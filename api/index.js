@@ -2,8 +2,23 @@
 "use strict";
 
 const https = require("https");
+const { Transform } = require("stream");
 
 const TIMEOUT_MS = 20000;
+
+const REWRITABLE_TYPES = new Set([
+  "text/html",
+  "application/xhtml+xml",
+  "text/plain",
+  "application/json",
+  "text/json",
+  "application/javascript",
+  "text/javascript",
+  "application/x-javascript",
+  "application/xml",
+  "text/xml",
+  "text/css"
+]);
 
 const METHODS = new Set([
   "GET", "HEAD", "POST",
@@ -158,6 +173,173 @@ function rewriteSetCookie(value) {
 
   return values.map(cookie =>
     String(cookie).replace(/;\s*domain=[^;]*/ig, "")
+  );
+}
+
+function isRewritableType(value) {
+  if (!value) return false;
+
+  const type = String(value)
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+
+  return REWRITABLE_TYPES.has(type);
+}
+
+function isHostChar(code) {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 45 ||
+    code === 46
+  );
+}
+
+function replaceBuffer(buffer, from, to, final) {
+  let index = 0;
+  let last = 0;
+  let pieces = null;
+
+  while (index <= buffer.length - from.length) {
+    const found = buffer.indexOf(from, index);
+
+    if (found === -1) break;
+
+    const end = found + from.length;
+
+    // The next byte is unknown until the stream ends: keep the
+    // match for the next chunk instead of rewriting too early.
+    if (end === buffer.length && !final) {
+      break;
+    }
+
+    // Do not rewrite lookalikes such as k12online.vn.evil.com
+    if (end < buffer.length && isHostChar(buffer[end])) {
+      index = found + 1;
+      continue;
+    }
+
+    if (!pieces) pieces = [];
+
+    pieces.push(buffer.subarray(last, found), to);
+    last = end;
+    index = end;
+  }
+
+  if (!pieces) return buffer;
+
+  pieces.push(buffer.subarray(last));
+  return Buffer.concat(pieces);
+}
+
+function buildReplacementPairs(target, proxyHost) {
+  const mainHost = target.host.toLowerCase();
+  const hosts = [mainHost];
+
+  if (!mainHost.startsWith("www.")) {
+    hosts.push("www." + mainHost);
+  }
+
+  const pairs = [];
+
+  for (const host of hosts) {
+    pairs.push(
+      ["https://" + host, "https://" + proxyHost],
+      ["http://" + host, "https://" + proxyHost],
+      ["https:\\/\\/" + host, "https:\\/\\/" + proxyHost],
+      ["http:\\/\\/" + host, "https:\\/\\/" + proxyHost],
+      ["\\/\\/" + host, "\\/\\/" + proxyHost],
+      ["//" + host, "//" + proxyHost],
+      ["https%3A%2F%2F" + host, "https%3A%2F%2F" + proxyHost],
+      ["https%3a%2f%2f" + host, "https%3a%2f%2f" + proxyHost],
+      ["http%3A%2F%2F" + host, "https%3A%2F%2F" + proxyHost],
+      ["http%3a%2f%2f" + host, "https%3a%2f%2f" + proxyHost],
+      ["%2F%2F" + host, "%2F%2F" + proxyHost],
+      ["%2f%2f" + host, "%2f%2f" + proxyHost]
+    );
+  }
+
+  return pairs
+    .map(([from, to]) => [Buffer.from(from), Buffer.from(to)])
+    .sort((a, b) => b[0].length - a[0].length);
+}
+
+function createBodyRewriter(target, proxyHost) {
+  const replacements = buildReplacementPairs(
+    target,
+    proxyHost
+  );
+
+  const maxPatternLength = replacements.reduce(
+    (max, pair) => Math.max(max, pair[0].length),
+    0
+  );
+
+  const keep = Math.max(64, maxPatternLength + 32);
+
+  let carry = Buffer.alloc(0);
+
+  function rewrite(buffer, final) {
+    let result = buffer;
+
+    for (const [from, to] of replacements) {
+      result = replaceBuffer(
+        result,
+        from,
+        to,
+        final
+      );
+    }
+
+    return result;
+  }
+
+  return new Transform({
+    transform(chunk, _encoding, callback) {
+      const data = rewrite(
+        carry.length
+          ? Buffer.concat([carry, chunk])
+          : chunk,
+        false
+      );
+
+      if (data.length > keep) {
+        this.push(data.subarray(0, data.length - keep));
+        carry = data.subarray(data.length - keep);
+      } else {
+        carry = data;
+      }
+
+      callback();
+    },
+
+    flush(callback) {
+      const data = rewrite(carry, true);
+
+      if (data.length) {
+        this.push(data);
+      }
+
+      callback();
+    }
+  });
+}
+
+function shouldRewriteBody(req, response) {
+  if (req.method === "HEAD") return false;
+
+  const status = response.statusCode || 0;
+
+  if (status === 204 || status === 304) return false;
+
+  const encoding = response.headers["content-encoding"];
+
+  if (encoding && encoding !== "identity") return false;
+
+  return isRewritableType(
+    response.headers["content-type"]
   );
 }
 
@@ -316,7 +498,27 @@ function proxy(req, res, target) {
         return;
       }
 
-      response.pipe(res);
+      if (
+        shouldRewriteBody(req, response) &&
+        req.headers.host
+      ) {
+        const rewriter = createBodyRewriter(
+          target,
+          req.headers.host
+        );
+
+        rewriter.on("error", error => {
+          if (!res.destroyed) {
+            res.destroy(error);
+          }
+
+          finish();
+        });
+
+        response.pipe(rewriter).pipe(res);
+      } else {
+        response.pipe(res);
+      }
 
       response.on("end", finish);
 
