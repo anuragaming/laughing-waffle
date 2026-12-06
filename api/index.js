@@ -68,10 +68,11 @@ function getDestination(req, base) {
 
   let pathname = incoming.pathname;
 
+  // Vercel rewrites keep the original URL in req.url, and this
+  // upstream app has real endpoints under /api/... . Only the
+  // bare function route is mapped to the upstream homepage.
   if (pathname === "/api") {
     pathname = "/";
-  } else if (pathname.startsWith("/api/")) {
-    pathname = pathname.slice(4);
   }
 
   const destination = new URL(base);
@@ -98,6 +99,7 @@ function requestHeaders(req, destination) {
     "user-agent",
     "cookie",
     "authorization",
+    "x-requested-with",
     "if-none-match",
     "if-modified-since",
     "range",
@@ -126,9 +128,9 @@ function rewriteLocation(value, target, req) {
       return value;
     }
 
-    const host =
-      req.headers["x-forwarded-host"] ||
-      req.headers.host;
+    // Never trust X-Forwarded-Host here: a client can spoof it
+    // and turn upstream redirects into an open redirect.
+    const host = req.headers.host;
 
     if (!host) return value;
 
@@ -207,9 +209,33 @@ function copyResponseHeaders(
 
     if (
       HOP_HEADERS.has(lower) ||
-      lower === "content-length" ||
-      lower === "content-encoding"
+      lower === "content-length"
     ) {
+      continue;
+    }
+
+    // The proxy owns CORS: upstream headers would otherwise
+    // overwrite the configured origin (or leak "Access-Control-
+    // Allow-Origin: *" to every caller).
+    if (
+      lower === "access-control-allow-origin" ||
+      lower === "access-control-allow-credentials" ||
+      lower === "access-control-allow-methods" ||
+      lower === "access-control-allow-headers"
+    ) {
+      continue;
+    }
+
+    if (lower === "vary") {
+      const current = String(res.getHeader("Vary") || "");
+      const merged = new Set(
+        (current + "," + String(value))
+          .split(",")
+          .map(item => item.trim())
+          .filter(Boolean)
+      );
+
+      res.setHeader("Vary", Array.from(merged).join(", "));
       continue;
     }
 
@@ -280,7 +306,13 @@ function proxy(req, res, target) {
         status === 304
       ) {
         response.resume();
-        response.on("end", finish);
+        response.on("end", () => {
+          if (!res.destroyed) {
+            res.end();
+          }
+
+          finish();
+        });
         return;
       }
 
@@ -343,6 +375,11 @@ function proxy(req, res, target) {
     });
 
     req.on("aborted", () => {
+      upstream.destroy();
+      finish();
+    });
+
+    req.on("error", () => {
       upstream.destroy();
       finish();
     });
