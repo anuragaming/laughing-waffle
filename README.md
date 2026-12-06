@@ -40,6 +40,16 @@ to switch back to it.
   host. Redirects (`Location`) to another school subdomain also update
   the active-school cookie.
 
+## Stale cookies
+
+Cookies left by older deployments are removed automatically. If a
+browser still gets a login loop, open this once to clear every proxy
+and legacy K12 cookie, then sign in again:
+
+```text
+https://bypass-k12.vercel.app/__reset
+```
+
 ## Health
 
 ```text

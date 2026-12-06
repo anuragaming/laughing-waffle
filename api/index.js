@@ -161,6 +161,63 @@ function tenantCookie(host) {
   );
 }
 
+// Cookies set by the old proxy (before tenant isolation) have
+// no prefix. They are stale duplicates of the new per-tenant
+// cookies and make the backend read the wrong CSRF/AUTH token.
+function isLegacyUpstreamCookie(name) {
+  return (
+    name === "AUTH_BEARER_default" ||
+    name === "be" ||
+    /^TS[0-9a-f]+$/i.test(name)
+  );
+}
+
+function deletionCookie(name) {
+  return (
+    name +
+    "=; Path=/; Max-Age=0; " +
+    "Expires=Thu, 01 Jan 1970 00:00:00 GMT; " +
+    "Secure; HttpOnly; SameSite=Lax"
+  );
+}
+
+function cookieNames(header) {
+  const names = [];
+  const seen = new Set();
+
+  for (const part of String(header || "").split(";")) {
+    const separator = part.indexOf("=");
+
+    if (separator === -1) continue;
+
+    const name = part.slice(0, separator).trim();
+
+    if (!name || seen.has(name)) continue;
+
+    seen.add(name);
+    names.push(name);
+  }
+
+  return names;
+}
+
+function legacyCookieDeletions(header) {
+  return cookieNames(header)
+    .filter(name => isLegacyUpstreamCookie(name))
+    .map(deletionCookie);
+}
+
+function resetCookieDeletions(header) {
+  return cookieNames(header)
+    .filter(
+      name =>
+        name === TENANT_COOKIE ||
+        name.startsWith("__k12_") ||
+        isLegacyUpstreamCookie(name)
+    )
+    .map(deletionCookie);
+}
+
 function isTenantHost(hostname, baseDomain) {
   const host = String(hostname || "").toLowerCase();
 
@@ -176,9 +233,19 @@ function isInfrastructureHost(hostname) {
   );
 }
 
-function redirect(res, location, host) {
+function redirect(res, location, host, extraCookies) {
+  const cookies = [];
+
   if (host) {
-    res.setHeader("Set-Cookie", tenantCookie(host));
+    cookies.push(tenantCookie(host));
+  }
+
+  if (Array.isArray(extraCookies)) {
+    cookies.push(...extraCookies);
+  }
+
+  if (cookies.length) {
+    res.setHeader("Set-Cookie", cookies);
   }
 
   res.statusCode = 302;
@@ -202,13 +269,28 @@ function upstreamCookieHeader(header, tenantHost) {
     ? tenantCookiePrefix(tenantHost)
     : "";
 
+  const parts = String(header || "")
+    .split(";")
+    .map(part => part.trim())
+    .filter(Boolean);
+
+  const activeNames = new Set();
+
+  for (const cookie of parts) {
+    const separator = cookie.indexOf("=");
+
+    if (separator === -1) continue;
+
+    const name = cookie.slice(0, separator);
+
+    if (prefix && name.startsWith(prefix)) {
+      activeNames.add(name.slice(prefix.length));
+    }
+  }
+
   const cookies = [];
 
-  for (const part of String(header || "").split(";")) {
-    const cookie = part.trim();
-
-    if (!cookie) continue;
-
+  for (const cookie of parts) {
     const separator = cookie.indexOf("=");
 
     if (separator === -1) continue;
@@ -227,6 +309,16 @@ function upstreamCookieHeader(header, tenantHost) {
         name.slice(prefix.length) + cookie.slice(separator)
       );
 
+      continue;
+    }
+
+    // Drop legacy unprefixed duplicates. Otherwise the backend
+    // receives two AUTH_BEARER_default/be/TS cookies and can pick
+    // the stale one, which breaks refresh and the next login.
+    if (
+      isLegacyUpstreamCookie(name) ||
+      activeNames.has(name)
+    ) {
       continue;
     }
 
@@ -734,6 +826,9 @@ function copyResponseHeaders(
     res.setHeader(name, value);
   }
 
+  // Clean up cookies left by the pre-tenant proxy versions.
+  cookies.push(...legacyCookieDeletions(req.headers.cookie));
+
   if (cookies.length) {
     res.setHeader("set-cookie", cookies);
   }
@@ -932,11 +1027,32 @@ module.exports = async function handler(req, res) {
       return sendJSON(res, 200, {
         status: "ok",
         service: "laughing-waffle",
-        version: "6.0.0",
+        version: "6.0.1",
         runtime: "nodejs",
         tenantDomain: getBaseDomain(healthTarget),
         timestamp: new Date().toISOString()
       });
+    }
+
+    // Manual escape hatch for a browser that still carries
+    // unusable cookies from an older deployment.
+    if (
+      incoming.pathname === "/__reset" ||
+      incoming.pathname === "/__reset/"
+    ) {
+      const cookies = resetCookieDeletions(
+        req.headers.cookie
+      );
+
+      res.statusCode = 302;
+      res.setHeader("Location", "/");
+      res.setHeader("Cache-Control", "no-store");
+
+      if (cookies.length) {
+        res.setHeader("Set-Cookie", cookies);
+      }
+
+      return res.end();
     }
 
     if (req.method === "OPTIONS") {
@@ -995,7 +1111,8 @@ module.exports = async function handler(req, res) {
       return redirect(
         res,
         nextPath + incoming.search,
-        host
+        host,
+        legacyCookieDeletions(req.headers.cookie)
       );
     }
 
@@ -1025,7 +1142,8 @@ module.exports = async function handler(req, res) {
       return redirect(
         res,
         incoming.pathname + (search ? "?" + search : ""),
-        host
+        host,
+        legacyCookieDeletions(req.headers.cookie)
       );
     }
 
