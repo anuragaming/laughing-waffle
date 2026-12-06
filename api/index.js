@@ -4,7 +4,6 @@
 const https = require("https");
 
 const TIMEOUT_MS = 20000;
-const HTML_LIMIT = 2 * 1024 * 1024;
 
 const METHODS = new Set([
   "GET", "HEAD", "POST",
@@ -21,101 +20,6 @@ const HOP_HEADERS = new Set([
   "transfer-encoding",
   "upgrade"
 ]);
-
-// Giữ nguyên Anti-VISIBILITY hiện tại.
-// Không bổ sung cơ chế né giám sát khác.
-const ANTI_VISIBILITY_SCRIPT = `<script data-anti-visibility>
-(function () {
-  "use strict";
-
-  try {
-    function define(obj, key, getter) {
-      try {
-        Object.defineProperty(obj, key, {
-          get: getter,
-          configurable: true
-        });
-      } catch (e) {}
-    }
-
-    var proto = Document.prototype;
-
-    define(proto, "hidden", function () {
-      return false;
-    });
-
-    define(proto, "visibilityState", function () {
-      return "visible";
-    });
-
-    define(proto, "webkitHidden", function () {
-      return false;
-    });
-
-    define(proto, "webkitVisibilityState", function () {
-      return "visible";
-    });
-
-    define(proto, "mozHidden", function () {
-      return false;
-    });
-
-    define(proto, "msHidden", function () {
-      return false;
-    });
-
-    try {
-      proto.hasFocus = function () {
-        return true;
-      };
-    } catch (e) {}
-
-    var events = [
-      "visibilitychange",
-      "webkitvisibilitychange",
-      "mozvisibilitychange",
-      "msvisibilitychange",
-      "blur"
-    ];
-
-    function stop(e) {
-      if (
-        e.type === "blur" &&
-        e.target !== window &&
-        e.target !== document
-      ) return;
-
-      e.stopImmediatePropagation();
-    }
-
-    events.forEach(function (name) {
-      window.addEventListener(name, stop, true);
-      document.addEventListener(name, stop, true);
-    });
-
-    try {
-      Object.defineProperty(proto, "onvisibilitychange", {
-        get: function () {
-          return null;
-        },
-        set: function () {},
-        configurable: true
-      });
-    } catch (e) {}
-
-    try {
-      Object.defineProperty(window, "onblur", {
-        get: function () {
-          return null;
-        },
-        set: function () {},
-        configurable: true
-      });
-    } catch (e) {}
-
-  } catch (e) {}
-})();
-</script>`;
 
 function sendJSON(res, status, data) {
   if (res.headersSent || res.destroyed) return;
@@ -212,44 +116,6 @@ function requestHeaders(req, destination) {
   return headers;
 }
 
-function isHtml(type) {
-  return /^text\/html(?:\s*;|$)/i.test(
-    String(type || "")
-  );
-}
-
-function injectHtml(html) {
-  if (html.includes("data-anti-visibility")) {
-    return html;
-  }
-
-  const head = /<head(?:\s[^>]*)?>/i.exec(html);
-
-  if (head) {
-    const at = head.index + head[0].length;
-
-    return (
-      html.slice(0, at) +
-      ANTI_VISIBILITY_SCRIPT +
-      html.slice(at)
-    );
-  }
-
-  const root = /<html(?:\s[^>]*)?>/i.exec(html);
-
-  if (root) {
-    const at = root.index + root[0].length;
-
-    return (
-      html.slice(0, at) +
-      ANTI_VISIBILITY_SCRIPT +
-      html.slice(at)
-    );
-  }
-
-  return ANTI_VISIBILITY_SCRIPT + html;
-}
-
 function rewriteLocation(value, target, req) {
   if (!value) return value;
 
@@ -330,8 +196,7 @@ function copyResponseHeaders(
   response,
   res,
   req,
-  target,
-  bodyWillChange
+  target
 ) {
   for (const [name, value] of Object.entries(
     response.headers
@@ -358,18 +223,9 @@ function copyResponseHeaders(
         name,
         rewriteSetCookie(value)
       );
-    } else if (
-      bodyWillChange &&
-      ["etag", "content-md5", "content-range"].includes(lower)
-    ) {
-      continue;
     } else {
       res.setHeader(name, value);
     }
-  }
-
-  if (bodyWillChange) {
-    res.removeHeader("content-length");
   }
 }
 
@@ -407,26 +263,7 @@ function proxy(req, res, target) {
       timeout: TIMEOUT_MS
 
     }, response => {
-
       const status = response.statusCode || 502;
-
-      const contentType =
-        response.headers["content-type"] || "";
-
-      const charsetMatch =
-        /charset\s*=\s*"?([^;"\s]+)/i.exec(contentType);
-
-      const utf8 =
-        !charsetMatch ||
-        /^utf-?8$/i.test(charsetMatch[1]);
-
-      const canInject =
-        status >= 200 &&
-        status < 300 &&
-        status !== 206 &&
-        req.method !== "HEAD" &&
-        isHtml(contentType) &&
-        utf8;
 
       res.statusCode = status;
 
@@ -434,8 +271,7 @@ function proxy(req, res, target) {
         response,
         res,
         req,
-        target,
-        canInject
+        target
       );
 
       if (
@@ -448,100 +284,18 @@ function proxy(req, res, target) {
         return;
       }
 
-      // Non-HTML: stream directly.
-      if (!canInject) {
-        response.pipe(res);
+      response.pipe(res);
 
-        response.on("end", finish);
-
-        response.on("error", error => {
-          if (!res.destroyed) {
-            res.destroy(error);
-          }
-
-          finish();
-        });
-
-        return;
-      }
-
-      // HTML: bounded buffering for safe content modification.
-      const chunks = [];
-
-      let size = 0;
-      let overflow = false;
-
-      response.on("data", chunk => {
-        size += chunk.length;
-
-        if (size > HTML_LIMIT) {
-          overflow = true;
-          chunks.length = 0;
-
-          response.destroy(
-            new Error("HTML_RESPONSE_TOO_LARGE")
-          );
-
-        } else if (!overflow) {
-          chunks.push(chunk);
-        }
-      });
-
-      response.on("end", () => {
-        if (overflow) return;
-
-        try {
-          const html = Buffer.concat(chunks)
-            .toString("utf8");
-
-          const output = Buffer.from(
-            injectHtml(html),
-            "utf8"
-          );
-
-          res.setHeader(
-            "Content-Length",
-            String(output.length)
-          );
-
-          res.end(output);
-
-        } catch (error) {
-          console.error(
-            "HTML processing error:",
-            error.message
-          );
-
-          if (!res.headersSent) {
-            sendJSON(res, 502, {
-              error: "HTML_PROCESSING_FAILED"
-            });
-          } else {
-            res.destroy(error);
-          }
-        }
-
-        finish();
-      });
+      response.on("end", finish);
 
       response.on("error", error => {
-        console.error(
-          "Upstream HTML error:",
-          error.message
-        );
-
         if (!res.destroyed) {
-          if (!res.headersSent) {
-            sendJSON(res, 502, {
-              error: "UPSTREAM_RESPONSE_ERROR"
-            });
-          } else {
-            res.destroy(error);
-          }
+          res.destroy(error);
         }
 
         finish();
       });
+
     });
 
     upstream.setTimeout(TIMEOUT_MS, () => {
