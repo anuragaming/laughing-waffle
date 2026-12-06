@@ -36,6 +36,206 @@ const HOP_HEADERS = new Set([
   "upgrade"
 ]);
 
+// Tenant routing. K12Online serves each school from its own
+// <school>.k12online.vn host, but all of them share the same
+// application paths. A cookie keeps the chosen host while the
+// browser URL stays on the proxy.
+const TENANT_COOKIE = "__k12_upstream";
+const TENANT_PREFIX = "/_t/";
+const DEFAULT_TENANT_DOMAIN = "k12online.vn";
+const HOST_PATTERN =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+
+// Assets and realtime endpoints must keep loading from their
+// original CDN; routing them through the proxy would only add
+// latency and could break websocket/static behaviour.
+const INFRASTRUCTURE_HOSTS = new Set([
+  "static.k12online.vn",
+  "cdn.k12online.vn",
+  "chat.k12online.vn",
+  "oss.k12online.vn"
+]);
+
+function parseCookies(header) {
+  const cookies = {};
+
+  for (const part of String(header || "").split(";")) {
+    const separator = part.indexOf("=");
+
+    if (separator === -1) continue;
+
+    const name = part.slice(0, separator).trim();
+    const value = part.slice(separator + 1).trim();
+
+    if (!name) continue;
+
+    try {
+      cookies[name] = decodeURIComponent(value);
+    } catch (_) {
+      cookies[name] = value;
+    }
+  }
+
+  return cookies;
+}
+
+function getBaseDomain(target) {
+  const configured = process.env.TENANT_DOMAIN;
+
+  if (configured) {
+    return String(configured)
+      .trim()
+      .toLowerCase()
+      .replace(/^\.+/, "")
+      .replace(/\/+$/, "");
+  }
+
+  const host = target.hostname.toLowerCase();
+
+  // The upstream is known to be K12Online. When TARGET_ORIGIN
+  // points at a school host, strip that label so all sibling
+  // schools remain addressable.
+  if (host === DEFAULT_TENANT_DOMAIN) {
+    return DEFAULT_TENANT_DOMAIN;
+  }
+
+  if (host.endsWith("." + DEFAULT_TENANT_DOMAIN)) {
+    return DEFAULT_TENANT_DOMAIN;
+  }
+
+  return host;
+}
+
+function normalizeTenant(raw, baseDomain) {
+  if (!raw) return null;
+
+  let value = String(raw)
+    .trim()
+    .toLowerCase();
+
+  if (
+    value === "default" ||
+    value === "root" ||
+    value === "main"
+  ) {
+    return baseDomain;
+  }
+
+  // Accept a full URL, a full host, or only the school label.
+  value = value
+    .replace(/^https?:\/\//, "")
+    .replace(/\/.*$/, "")
+    .replace(/\.$/, "");
+
+  if (!value) return null;
+
+  if (!value.includes(".")) {
+    value += "." + baseDomain;
+  }
+
+  if (!HOST_PATTERN.test(value)) return null;
+
+  if (
+    value !== baseDomain &&
+    !value.endsWith("." + baseDomain)
+  ) {
+    return null;
+  }
+
+  return value;
+}
+
+function getTenantHost(req, baseDomain) {
+  const cookies = parseCookies(req.headers.cookie);
+  const stored = cookies[TENANT_COOKIE];
+
+  return normalizeTenant(stored, baseDomain);
+}
+
+function tenantCookie(host) {
+  return (
+    TENANT_COOKIE +
+    "=" +
+    host +
+    "; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=31536000"
+  );
+}
+
+function isTenantHost(hostname, baseDomain) {
+  const host = String(hostname || "").toLowerCase();
+
+  return (
+    host === baseDomain ||
+    host.endsWith("." + baseDomain)
+  );
+}
+
+function isInfrastructureHost(hostname) {
+  return INFRASTRUCTURE_HOSTS.has(
+    String(hostname || "").toLowerCase()
+  );
+}
+
+function redirect(res, location, host) {
+  if (host) {
+    res.setHeader("Set-Cookie", tenantCookie(host));
+  }
+
+  res.statusCode = 302;
+  res.setHeader("Location", location);
+  res.setHeader("Cache-Control", "no-store");
+  res.end();
+}
+
+function tenantCookiePrefix(host) {
+  return (
+    "__k12_" +
+    String(host || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, "_") +
+    "__"
+  );
+}
+
+function upstreamCookieHeader(header, tenantHost) {
+  const prefix = tenantHost
+    ? tenantCookiePrefix(tenantHost)
+    : "";
+
+  const cookies = [];
+
+  for (const part of String(header || "").split(";")) {
+    const cookie = part.trim();
+
+    if (!cookie) continue;
+
+    const separator = cookie.indexOf("=");
+
+    if (separator === -1) continue;
+
+    const name = cookie.slice(0, separator);
+
+    // Never forward the proxy's own tenant selector.
+    if (name === TENANT_COOKIE) continue;
+
+    if (name.startsWith("__k12_")) {
+      // Cookies set by another tenant stay isolated in that
+      // tenant's browser-side cookie jar.
+      if (!prefix || !name.startsWith(prefix)) continue;
+
+      cookies.push(
+        name.slice(prefix.length) + cookie.slice(separator)
+      );
+
+      continue;
+    }
+
+    cookies.push(cookie);
+  }
+
+  return cookies.join("; ");
+}
+
 function sendJSON(res, status, data) {
   if (res.headersSent || res.destroyed) return;
 
@@ -103,7 +303,26 @@ function getDestination(req, base) {
   return destination;
 }
 
-function requestHeaders(req, destination) {
+function rewriteBrowserOrigin(value, req, destination) {
+  if (!value) return value;
+
+  try {
+    const origin = new URL(value);
+
+    if (origin.host === req.headers.host) {
+      const path =
+        origin.pathname === "/" ? "" : origin.pathname;
+
+      return destination.origin + path + origin.search;
+    }
+  } catch (_) {
+    // Keep malformed values untouched; upstream will reject.
+  }
+
+  return value;
+}
+
+function requestHeaders(req, destination, tenantHost) {
   const headers = {};
 
   const allowed = [
@@ -112,13 +331,13 @@ function requestHeaders(req, destination) {
     "content-type",
     "content-length",
     "user-agent",
-    "cookie",
     "authorization",
     "x-requested-with",
     "if-none-match",
     "if-modified-since",
     "range",
-    "origin"
+    "origin",
+    "referer"
   ];
 
   for (const name of allowed) {
@@ -127,53 +346,109 @@ function requestHeaders(req, destination) {
     }
   }
 
+  if (req.headers.cookie !== undefined) {
+    const cookies = upstreamCookieHeader(
+      req.headers.cookie,
+      tenantHost
+    );
+
+    if (cookies) {
+      headers.cookie = cookies;
+    }
+  }
+
+  if (headers.origin) {
+    headers.origin = rewriteBrowserOrigin(
+      headers.origin,
+      req,
+      destination
+    );
+  }
+
+  if (headers.referer) {
+    headers.referer = rewriteBrowserOrigin(
+      headers.referer,
+      req,
+      destination
+    );
+  }
+
   headers.host = destination.host;
   headers["accept-encoding"] = "identity";
 
   return headers;
 }
 
-function rewriteLocation(value, target, req) {
-  if (!value) return value;
+function rewriteLocation(value, target, req, baseDomain) {
+  if (!value) return { location: value, tenant: null };
 
   try {
     const resolved = new URL(value, target);
 
-    if (resolved.origin !== target.origin) {
-      return value;
+    if (!isTenantHost(resolved.hostname, baseDomain)) {
+      return { location: value, tenant: null };
+    }
+
+    // A redirect to the static CDN is a file download, not an
+    // application navigation. Keep it on its real origin.
+    if (isInfrastructureHost(resolved.hostname)) {
+      return { location: value, tenant: null };
     }
 
     // Never trust X-Forwarded-Host here: a client can spoof it
     // and turn upstream redirects into an open redirect.
     const host = req.headers.host;
 
-    if (!host) return value;
+    if (!host) return { location: value, tenant: null };
 
     const proto =
       req.headers["x-forwarded-proto"] || "https";
 
-    return (
-      proto +
-      "://" +
-      host +
-      resolved.pathname +
-      resolved.search +
-      resolved.hash
-    );
+    const tenant =
+      resolved.hostname !== target.hostname &&
+      resolved.hostname !== baseDomain &&
+      !resolved.hostname.startsWith("www.")
+        ? resolved.hostname
+        : null;
+
+    return {
+      location:
+        proto +
+        "://" +
+        host +
+        resolved.pathname +
+        resolved.search +
+        resolved.hash,
+      tenant
+    };
 
   } catch (_) {
-    return value;
+    return { location: value, tenant: null };
   }
 }
 
-function rewriteSetCookie(value) {
+function rewriteSetCookie(value, tenantHost) {
   const values = Array.isArray(value)
     ? value
     : [value];
 
-  return values.map(cookie =>
-    String(cookie).replace(/;\s*domain=[^;]*/ig, "")
-  );
+  const prefix = tenantHost
+    ? tenantCookiePrefix(tenantHost)
+    : "";
+
+  return values.map(cookie => {
+    let result = String(cookie);
+
+    if (prefix) {
+      const separator = result.indexOf("=");
+
+      if (separator > 0) {
+        result = prefix + result;
+      }
+    }
+
+    return result.replace(/;\s*domain=[^;]*/ig, "");
+  });
 }
 
 function isRewritableType(value) {
@@ -234,12 +509,16 @@ function replaceBuffer(buffer, from, to, final) {
   return Buffer.concat(pieces);
 }
 
-function buildReplacementPairs(target, proxyHost) {
+function buildReplacementPairs(target, proxyHost, baseDomain) {
   const mainHost = target.host.toLowerCase();
-  const hosts = [mainHost];
+  const hosts = new Set([mainHost, baseDomain]);
 
   if (!mainHost.startsWith("www.")) {
-    hosts.push("www." + mainHost);
+    hosts.add("www." + mainHost);
+  }
+
+  if (!baseDomain.startsWith("www.")) {
+    hosts.add("www." + baseDomain);
   }
 
   const pairs = [];
@@ -266,10 +545,11 @@ function buildReplacementPairs(target, proxyHost) {
     .sort((a, b) => b[0].length - a[0].length);
 }
 
-function createBodyRewriter(target, proxyHost) {
+function createBodyRewriter(target, proxyHost, baseDomain) {
   const replacements = buildReplacementPairs(
     target,
-    proxyHost
+    proxyHost,
+    baseDomain
   );
 
   const maxPatternLength = replacements.reduce(
@@ -380,8 +660,12 @@ function copyResponseHeaders(
   response,
   res,
   req,
-  target
+  target,
+  baseDomain,
+  tenantHost
 ) {
+  const cookies = [];
+
   for (const [name, value] of Object.entries(
     response.headers
   )) {
@@ -422,22 +706,40 @@ function copyResponseHeaders(
     }
 
     if (lower === "location") {
-      res.setHeader(
-        name,
-        rewriteLocation(value, target, req)
+      const rewritten = rewriteLocation(
+        value,
+        target,
+        req,
+        baseDomain
       );
-    } else if (lower === "set-cookie") {
-      res.setHeader(
-        name,
-        rewriteSetCookie(value)
-      );
-    } else {
-      res.setHeader(name, value);
+
+      res.setHeader(name, rewritten.location);
+
+      // A redirect can move the session to another school
+      // subdomain. Remember that host so the next request keeps
+      // using the same tenant through the proxy.
+      if (rewritten.tenant) {
+        cookies.push(tenantCookie(rewritten.tenant));
+      }
+      continue;
     }
+
+    if (lower === "set-cookie") {
+      cookies.push(
+        ...rewriteSetCookie(value, tenantHost)
+      );
+      continue;
+    }
+
+    res.setHeader(name, value);
+  }
+
+  if (cookies.length) {
+    res.setHeader("set-cookie", cookies);
   }
 }
 
-function proxy(req, res, target) {
+function proxy(req, res, target, baseDomain, tenantHost) {
   return new Promise(resolve => {
     let settled = false;
 
@@ -467,7 +769,11 @@ function proxy(req, res, target) {
       port: destination.port || 443,
       path: destination.pathname + destination.search,
       method: req.method,
-      headers: requestHeaders(req, destination),
+      headers: requestHeaders(
+        req,
+        destination,
+        tenantHost
+      ),
       timeout: TIMEOUT_MS
 
     }, response => {
@@ -479,7 +785,9 @@ function proxy(req, res, target) {
         response,
         res,
         req,
-        target
+        target,
+        baseDomain,
+        tenantHost
       );
 
       if (
@@ -504,7 +812,8 @@ function proxy(req, res, target) {
       ) {
         const rewriter = createBodyRewriter(
           target,
-          req.headers.host
+          req.headers.host,
+          baseDomain
         );
 
         rewriter.on("error", error => {
@@ -612,17 +921,20 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    const pathname = new URL(
+    const incoming = new URL(
       req.url || "/",
       "https://proxy.invalid"
-    ).pathname;
+    );
 
-    if (pathname === "/health") {
+    if (incoming.pathname === "/health") {
+      const healthTarget = getTarget();
+
       return sendJSON(res, 200, {
         status: "ok",
         service: "laughing-waffle",
-        version: "5.0.0",
+        version: "6.0.0",
         runtime: "nodejs",
+        tenantDomain: getBaseDomain(healthTarget),
         timestamp: new Date().toISOString()
       });
     }
@@ -641,9 +953,96 @@ module.exports = async function handler(req, res) {
       return res.end();
     }
 
-    const target = getTarget();
+    const defaultTarget = getTarget();
+    const baseDomain = getBaseDomain(defaultTarget);
 
-    await proxy(req, res, target);
+    // /_t/<school>/... : choose the upstream school host once,
+    // then redirect to the same path without the prefix so every
+    // relative and root-absolute URL in the app keeps working.
+    if (incoming.pathname.startsWith(TENANT_PREFIX)) {
+      const rest = incoming.pathname.slice(
+        TENANT_PREFIX.length
+      );
+
+      const slash = rest.indexOf("/");
+
+      const rawTenant =
+        slash === -1 ? rest : rest.slice(0, slash);
+
+      const host = normalizeTenant(
+        rawTenant,
+        baseDomain
+      );
+
+      if (!host) {
+        return sendJSON(res, 400, {
+          error: "INVALID_TENANT"
+        });
+      }
+
+      let nextPath =
+        slash === -1 ? "/" : rest.slice(slash);
+
+      if (!nextPath.startsWith("/")) {
+        nextPath = "/" + nextPath;
+      }
+
+      if (/^[/\\]{2}/.test(nextPath)) {
+        nextPath =
+          "/" + nextPath.replace(/^[/\\]+/, "");
+      }
+
+      return redirect(
+        res,
+        nextPath + incoming.search,
+        host
+      );
+    }
+
+    // Deep links can carry ?__tenant=<school> instead. This is
+    // useful when the original link already has a query string.
+    const tenantParam =
+      incoming.searchParams.get("__tenant") ||
+      incoming.searchParams.get("__host");
+
+    if (tenantParam !== null) {
+      const host = normalizeTenant(
+        tenantParam,
+        baseDomain
+      );
+
+      if (!host) {
+        return sendJSON(res, 400, {
+          error: "INVALID_TENANT"
+        });
+      }
+
+      incoming.searchParams.delete("__tenant");
+      incoming.searchParams.delete("__host");
+
+      const search = incoming.searchParams.toString();
+
+      return redirect(
+        res,
+        incoming.pathname + (search ? "?" + search : ""),
+        host
+      );
+    }
+
+    const tenantHost =
+      getTenantHost(req, baseDomain) ||
+      defaultTarget.hostname.toLowerCase();
+
+    const target = new URL(defaultTarget.href);
+    target.hostname = tenantHost;
+
+    await proxy(
+      req,
+      res,
+      target,
+      baseDomain,
+      tenantHost
+    );
 
   } catch (error) {
     console.error(
