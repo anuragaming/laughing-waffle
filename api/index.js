@@ -66,62 +66,105 @@ const ANTI_VISIBLE_SCRIPT = `<script data-anti-visible="1">
   if (window.__ANTI_VISIBLE_INSTALLED__) return;
   window.__ANTI_VISIBLE_INSTALLED__ = true;
 
-  const defineProp = (obj, prop, getter) => {
+  const defineGetter = (obj, prop, getter) => {
+    if (!obj) return;
     try {
       Object.defineProperty(obj, prop, {
         get: getter,
+        set: () => {},
         configurable: true
       });
     } catch (_) {}
   };
 
-  defineProp(Document.prototype, "hidden", () => false);
-  defineProp(document, "hidden", () => false);
+  const forceVisible = () => {
+    defineGetter(Document.prototype, "hidden", () => false);
+    defineGetter(document, "hidden", () => false);
+    defineGetter(Document.prototype, "visibilityState", () => "visible");
+    defineGetter(document, "visibilityState", () => "visible");
+    defineGetter(Document.prototype, "webkitHidden", () => false);
+    defineGetter(document, "webkitHidden", () => false);
+    defineGetter(Document.prototype, "webkitVisibilityState", () => "visible");
+    defineGetter(document, "webkitVisibilityState", () => "visible");
+  };
 
-  defineProp(Document.prototype, "visibilityState", () => "visible");
-  defineProp(document, "visibilityState", () => "visible");
+  forceVisible();
 
-  defineProp(Document.prototype, "webkitHidden", () => false);
-  defineProp(document, "webkitHidden", () => false);
+  const patchHasFocus = (obj) => {
+    if (!obj) return;
+    try {
+      Object.defineProperty(obj, "hasFocus", {
+        value: () => true,
+        configurable: true,
+        writable: true
+      });
+    } catch (_) {
+      try { obj.hasFocus = () => true; } catch (__) {}
+    }
+  };
 
-  defineProp(Document.prototype, "webkitVisibilityState", () => "visible");
-  defineProp(document, "webkitVisibilityState", () => "visible");
-
-  if (typeof Document.prototype.hasFocus === "function") {
-    Document.prototype.hasFocus = () => true;
-  }
-  document.hasFocus = () => true;
+  patchHasFocus(Document.prototype);
+  patchHasFocus(document);
 
   const blockedEvents = new Set([
     "visibilitychange",
     "webkitvisibilitychange",
     "blur",
-    "focusout"
+    "focusout",
+    "pagehide",
+    "freeze"
   ]);
 
-  const wrapAddEventListener = (target) => {
-    if (!target || typeof target.addEventListener !== "function") return;
-    const origAdd = target.addEventListener;
-    target.addEventListener = function(type, listener, options) {
-      if (blockedEvents.has(String(type).toLowerCase())) {
+  const isTrackedTarget = (t) =>
+    t === window ||
+    t === document ||
+    t === document.body ||
+    t === document.documentElement;
+
+  const patchAddEventListener = (proto) => {
+    if (!proto || typeof proto.addEventListener !== "function") return;
+    const origAdd = proto.addEventListener;
+    proto.addEventListener = function(type, listener, options) {
+      const ev = String(type || "").toLowerCase();
+      if (blockedEvents.has(ev) && isTrackedTarget(this)) {
         return;
       }
       return origAdd.call(this, type, listener, options);
     };
   };
 
-  wrapAddEventListener(document);
-  wrapAddEventListener(window);
+  if (typeof EventTarget !== "undefined") {
+    patchAddEventListener(EventTarget.prototype);
+  }
+  patchAddEventListener(window);
+  patchAddEventListener(document);
+
+  for (const ev of blockedEvents) {
+    window.addEventListener(ev, (e) => {
+      e.stopImmediatePropagation();
+      e.stopPropagation();
+    }, true);
+    document.addEventListener(ev, (e) => {
+      e.stopImmediatePropagation();
+      e.stopPropagation();
+    }, true);
+  }
 
   for (const prop of [
     "onvisibilitychange",
     "onwebkitvisibilitychange",
     "onblur",
-    "onfocusout"
+    "onfocusout",
+    "onpagehide"
   ]) {
-    defineProp(document, prop, () => null);
-    defineProp(window, prop, () => null);
+    defineGetter(window, prop, () => null);
+    defineGetter(document, prop, () => null);
   }
+
+  setInterval(() => {
+    forceVisible();
+    patchHasFocus(document);
+  }, 250);
 })();
 </script>`;
 
@@ -715,12 +758,13 @@ function buildReplacementPairs(target, proxyHost, baseDomain) {
 function injectAntiVisible(buffer, state) {
   if (state.injected || !buffer.length) return buffer;
 
-  const lower = buffer.toString("latin1").toLowerCase();
-  const headIdx = lower.indexOf("<head");
+  const text = buffer.toString("latin1");
+  const lower = text.toLowerCase();
 
-  if (headIdx !== -1) {
-    const closeIdx = lower.indexOf(">", headIdx);
+  if (state.waitingHeadClose) {
+    const closeIdx = lower.indexOf(">");
     if (closeIdx !== -1) {
+      state.waitingHeadClose = false;
       state.injected = true;
       const insertAt = closeIdx + 1;
       return Buffer.concat([
@@ -732,8 +776,23 @@ function injectAntiVisible(buffer, state) {
     return buffer;
   }
 
-  // Fallback if there is no <head> tag: inject right at the start of the HTML document.
-  const firstNonWs = buffer.toString("latin1").search(/\S/);
+  const headIdx = lower.indexOf("<head");
+  if (headIdx !== -1) {
+    const closeIdx = lower.indexOf(">", headIdx);
+    if (closeIdx !== -1) {
+      state.injected = true;
+      const insertAt = closeIdx + 1;
+      return Buffer.concat([
+        buffer.subarray(0, insertAt),
+        Buffer.from(ANTI_VISIBLE_SCRIPT),
+        buffer.subarray(insertAt)
+      ]);
+    }
+    state.waitingHeadClose = true;
+    return buffer;
+  }
+
+  const firstNonWs = text.search(/\S/);
   if (firstNonWs !== -1 && (lower[firstNonWs] === "<" || state.flushing)) {
     state.injected = true;
     return Buffer.concat([
@@ -758,7 +817,11 @@ function createBodyRewriter(target, proxyHost, baseDomain, injectHtml) {
   );
 
   const keep = Math.max(64, maxPatternLength + 32);
-  const injectState = { injected: !injectHtml, flushing: false };
+  const injectState = {
+    injected: !injectHtml,
+    flushing: false,
+    waitingHeadClose: false
+  };
 
   let carry = Buffer.alloc(0);
 
