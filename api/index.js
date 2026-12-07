@@ -4,6 +4,12 @@ const https = require("https");
 const { Transform } = require("stream");
 
 const TIMEOUT_MS = 20000;
+const ANTI_VISIBLE_ENABLED = process.env.ANTI_VISIBLE !== "0";
+
+const HTML_TYPES = new Set([
+  "text/html",
+  "application/xhtml+xml"
+]);
 
 const REWRITABLE_TYPES = new Set([
   "text/html",
@@ -35,1089 +41,6 @@ const HOP_HEADERS = new Set([
   "upgrade"
 ]);
 
-// ============================================================
-// ANTI VISIBLE MODULE
-// Chặn tracking, fingerprinting, visibility API, analytics,
-// beacon, và các kỹ thuật theo dõi phía client.
-// ============================================================
-
-const ANTI_VISIBLE_COOKIE = "__av_mode";
-const ANTI_VISIBLE_MAX_AGE = 31536000; // 1 năm
-
-// Danh sách domain tracking phổ biến cần chặn ở tầng proxy.
-const TRACKING_HOSTS = new Set([
-  "google-analytics.com",
-  "www.google-analytics.com",
-  "ssl.google-analytics.com",
-  "googletagmanager.com",
-  "www.googletagmanager.com",
-  "googletagservices.com",
-  "www.googletagservices.com",
-  "doubleclick.net",
-  "googleadservices.com",
-  "www.googleadservices.com",
-  "facebook.com",
-  "connect.facebook.net",
-  "graph.facebook.com",
-  "pixel.facebook.com",
-  "analytics.facebook.com",
-  "hotjar.com",
-  "static.hotjar.com",
-  "script.hotjar.com",
-  "vars.hotjar.com",
-  "mixpanel.com",
-  "api.mixpanel.com",
-  "cdn.mxpnl.com",
-  "segment.com",
-  "api.segment.io",
-  "cdn.segment.com",
-  "amplitude.com",
-  "api.amplitude.com",
-  "cdn.amplitude.com",
-  "fullstory.com",
-  "rs.fullstory.com",
-  "fs.fullstory.com",
-  "clarity.ms",
-  "www.clarity.ms",
-  "newrelic.com",
-  "js-agent.newrelic.com",
-  "bam.nr-data.net",
-  "sentry.io",
-  "o0.ingest.sentry.io",
-  "bugsnag.com",
-  "notify.bugsnag.com",
-  "rollbar.com",
-  "api.rollbar.com",
-  "logrocket.com",
-  "cdn.lr-ingest.io",
-  "lr-ingest.io",
-  "smartlook.com",
-  "web.smartlook.com",
-  "mouseflow.com",
-  "cdn.mouseflow.com",
-  "crazyegg.com",
-  "script.crazyegg.com",
-  "optimizely.com",
-  "cdn.optimizely.com",
-  "vwo.com",
-  "dev.visualwebsiteoptimizer.com",
-  "heapanalytics.com",
-  "cdn.heapanalytics.com",
-  "statcounter.com",
-  "secure.statcounter.com",
-  "yandex.ru",
-  "mc.yandex.ru",
-  "metrika.yandex.ru",
-  "scorecardresearch.com",
-  "sb.scorecardresearch.com",
-  "quantserve.com",
-  "secure.quantserve.com",
-  "chartbeat.com",
-  "static.chartbeat.com",
-  "ping.chartbeat.net",
-  "parsely.com",
-  "cdn.parsely.com",
-  "p.parsely.com",
-  "matomo.cloud",
-  "cdn.matomo.cloud",
-  "piwik.pro",
-  "cdn.piwik.pro",
-  "plausible.io",
-  "plausible.io",
-  "umami.is",
-  "analytics.umami.is",
-  "cloud.umami.is",
-  "clicky.com",
-  "static.getclicky.com",
-  "in.getclicky.com",
-  "kissmetrics.com",
-  "i.kissmetrics.com",
-  "trackjs.com",
-  "cdn.trackjs.com",
-  "raygun.io",
-  "api.raygun.io",
-  "airship.com",
-  "combine.urbanairship.com",
-  "braze.com",
-  "sdk.iad-01.braze.com",
-  "onesignal.com",
-  "cdn.onesignal.com",
-  "api.onesignal.com",
-  "pushcrew.com",
-  "cdn.pushcrew.com",
-  "pushengage.com",
-  "cdn.pushengage.com",
-  "sendpulse.com",
-  "cdn.sendpulse.com",
-  "tawk.to",
-  "embed.tawk.to",
-  "crisp.chat",
-  "client.crisp.chat",
-  "intercom.io",
-  "js.intercomcdn.com",
-  "api.intercom.io",
-  "zendesk.com",
-  "static.zdassets.com",
-  "ekr.zdassets.com",
-  "drift.com",
-  "js.driftt.com",
-  "api.drift.com",
-  "hubspot.com",
-  "js.hs-scripts.com",
-  "js.hs-analytics.net",
-  "js.hs-banner.com",
-  "track.hubspot.com",
-  "api.hubapi.com",
-  "marketo.com",
-  "munchkin.marketo.net",
-  "pardot.com",
-  "pi.pardot.com",
-  "salesforce.com",
-  "c.salesforce.com",
-  "linkedin.com",
-  "snap.licdn.com",
-  "px.ads.linkedin.com",
-  "twitter.com",
-  "static.ads-twitter.com",
-  "analytics.twitter.com",
-  "tiktok.com",
-  "analytics.tiktok.com",
-  "business-api.tiktok.com",
-  "pinterest.com",
-  "s.pinimg.com",
-  "ct.pinterest.com",
-  "reddit.com",
-  "www.redditstatic.com",
-  "alb.reddit.com",
-  "snapchat.com",
-  "sc-static.net",
-  "tr.snapchat.com",
-  "criteo.com",
-  "static.criteo.net",
-  "dis.criteo.com",
-  "taboola.com",
-  "cdn.taboola.com",
-  "trc.taboola.com",
-  "outbrain.com",
-  "widgets.outbrain.com",
-  "log.outbrain.com",
-  "adroll.com",
-  "d.adroll.com",
-  "s.adroll.com",
-  "bing.com",
-  "bat.bing.com",
-  "clarity.microsoft.com",
-  "ads.linkedin.com",
-  "ads.pinterest.com",
-  "ads.tiktok.com",
-  "ads.twitter.com",
-  "ads.youtube.com",
-  "pagead2.googlesyndication.com",
-  "partner.googleadservices.com",
-  "pubads.g.doubleclick.net",
-  "securepubads.g.doubleclick.net",
-  "stats.g.doubleclick.net",
-  "cm.g.doubleclick.net",
-  "adservice.google.com",
-  "adservice.google.com.vn",
-  "pagead-googlehosted.l.google.com",
-  "tpc.googlesyndication.com",
-  "www.googletagservices.com",
-  "www.google.com/pagead",
-  "googleads.g.doubleclick.net",
-  "www.googleadservices.com",
-  "partner.googleadservices.com",
-  "aframe.bing.com",
-  "bat.bing.com",
-  "c.bing.com",
-  "clarity.ms",
-  "c.clarity.ms",
-  "k.clarity.ms",
-  "scripts.clarity.ms",
-  "www.clarity.ms"
-]);
-
-// Header tracking cần loại bỏ trước khi gửi upstream.
-const TRACKING_HEADERS = new Set([
-  "x-client-data",
-  "x-chrome-uma",
-  "x-google-analytics",
-  "x-goog-authuser",
-  "x-goog-pageid",
-  "x-goog-visitor-id",
-  "x-firebase-locale",
-  "x-firebase-gmpid",
-  "x-request-id",
-  "x-correlation-id",
-  "x-trace-id",
-  "x-b3-traceid",
-  "x-b3-spanid",
-  "x-b3-parentspanid",
-  "x-b3-sampled",
-  "x-b3-flags",
-  "x-ot-span-context",
-  "traceparent",
-  "tracestate",
-  "x-cloud-trace-context",
-  "x-amzn-trace-id",
-  "x-datadog-trace-id",
-  "x-datadog-parent-id",
-  "x-datadog-sampling-priority",
-  "sentry-trace",
-  "baggage",
-  "x-newrelic-id",
-  "x-newrelic-transaction",
-  "x-newrelic-app-data",
-  "x-newrelic-synthetics",
-  "x-ray-id",
-  "x-request-start",
-  "x-request-id",
-  "x-forwarded-for",
-  "x-forwarded-host",
-  "x-forwarded-proto",
-  "x-real-ip",
-  "forwarded",
-  "via",
-  "x-varnish",
-  "x-cache",
-  "x-cache-hits",
-  "x-served-by",
-  "x-timer",
-  "cf-ray",
-  "cf-connecting-ip",
-  "cf-ipcountry",
-  "cf-visitor",
-  "true-client-ip",
-  "x-client-ip",
-  "x-cluster-client-ip",
-  "x-original-forwarded-for",
-  "x-original-ip",
-  "client-ip",
-  "fastly-client-ip",
-  "x-heroku-queue-wait-time",
-  "x-heroku-queue-depth",
-  "x-heroku-dynos-in-use",
-  "x-request-start",
-  "x-queue-start"
-]);
-
-// Script fingerprint cần inject vào HTML để vô hiệu hóa
-// các API theo dõi phía client.
-const ANTI_VISIBLE_CLIENT_SCRIPT = `
-(function(){
-  "use strict";
-
-  // 1. Vô hiệu hóa Page Visibility API
-  try {
-    Object.defineProperty(document, "hidden", {
-      get: function(){ return false; },
-      configurable: true
-    });
-    Object.defineProperty(document, "visibilityState", {
-      get: function(){ return "visible"; },
-      configurable: true
-    });
-    Object.defineProperty(document, "webkitHidden", {
-      get: function(){ return false; },
-      configurable: true
-    });
-    Object.defineProperty(document, "webkitVisibilityState", {
-      get: function(){ return "visible"; },
-      configurable: true
-    });
-    document.hasFocus = function(){ return true; };
-  } catch(e){}
-
-  // 2. Chặn visibilitychange và blur/focus events
-  var _addEventListener = EventTarget.prototype.addEventListener;
-  EventTarget.prototype.addEventListener = function(type, listener, options){
-    var blocked = ["visibilitychange", "webkitvisibilitychange", "blur", "pagehide", "freeze", "resume"];
-    if (blocked.indexOf(String(type).toLowerCase()) !== -1){
-      return;
-    }
-    return _addEventListener.call(this, type, listener, options);
-  };
-
-  // 3. Vô hiệu hóa navigator.sendBeacon
-  try {
-    if (navigator.sendBeacon) {
-      navigator.sendBeacon = function(){ return true; };
-    }
-  } catch(e){}
-
-  // 4. Chặn fetch tới domain tracking
-  var _fetch = window.fetch;
-  if (_fetch) {
-    var blockedHosts = ${JSON.stringify(Array.from(TRACKING_HOSTS))};
-    window.fetch = function(input, init){
-      try {
-        var url = typeof input === "string" ? input : (input && input.url) || "";
-        var lower = url.toLowerCase();
-        for (var i = 0; i < blockedHosts.length; i++){
-          if (lower.indexOf(blockedHosts[i]) !== -1){
-            return Promise.resolve(new Response("", {status: 204}));
-          }
-        }
-      } catch(e){}
-      return _fetch.apply(this, arguments);
-    };
-  }
-
-  // 5. Chặn XMLHttpRequest tới domain tracking
-  var _open = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function(method, url){
-    try {
-      var lower = String(url || "").toLowerCase();
-      var blockedHosts = ${JSON.stringify(Array.from(TRACKING_HOSTS))};
-      for (var i = 0; i < blockedHosts.length; i++){
-        if (lower.indexOf(blockedHosts[i]) !== -1){
-          this.__blocked = true;
-          return;
-        }
-      }
-    } catch(e){}
-    return _open.apply(this, arguments);
-  };
-  var _send = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.send = function(){
-    if (this.__blocked) {
-      try {
-        Object.defineProperty(this, "readyState", {value: 4, configurable: true});
-        Object.defineProperty(this, "status", {value: 204, configurable: true});
-        if (typeof this.onreadystatechange === "function") {
-          this.onreadystatechange();
-        }
-        if (typeof this.onload === "function") {
-          this.onload();
-        }
-      } catch(e){}
-      return;
-    }
-    return _send.apply(this, arguments);
-  };
-
-  // 6. Vô hiệu hóa Image beacon (1x1 pixel tracking)
-  var _Image = window.Image;
-  window.Image = function(){
-    var img = new _Image();
-    try {
-      var _srcSet = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
-      if (_srcSet && _srcSet.set) {
-        Object.defineProperty(img, "src", {
-          set: function(value){
-            try {
-              var lower = String(value || "").toLowerCase();
-              var blockedHosts = ${JSON.stringify(Array.from(TRACKING_HOSTS))};
-              for (var i = 0; i < blockedHosts.length; i++){
-                if (lower.indexOf(blockedHosts[i]) !== -1){
-                  return;
-                }
-              }
-            } catch(e){}
-            _srcSet.set.call(this, value);
-          },
-          get: _srcSet.get,
-          configurable: true
-        });
-      }
-    } catch(e){}
-    return img;
-  };
-
-  // 7. Vô hiệu hóa WebRTC leak IP
-  try {
-    if (window.RTCPeerConnection) {
-      window.RTCPeerConnection = function(){
-        throw new Error("WebRTC disabled");
-      };
-      window.RTCPeerConnection.prototype = {};
-    }
-    if (window.webkitRTCPeerConnection) {
-      window.webkitRTCPeerConnection = function(){
-        throw new Error("WebRTC disabled");
-      };
-    }
-    if (window.mozRTCPeerConnection) {
-      window.mozRTCPeerConnection = function(){
-        throw new Error("WebRTC disabled");
-      };
-    }
-  } catch(e){}
-
-  // 8. Vô hiệu hóa Battery API (fingerprint)
-  try {
-    if (navigator.getBattery) {
-      navigator.getBattery = function(){
-        return Promise.reject(new Error("Battery API disabled"));
-      };
-    }
-  } catch(e){}
-
-  // 9. Vô hiệu hóa Geolocation API
-  try {
-    if (navigator.geolocation) {
-      navigator.geolocation.getCurrentPosition = function(success, error){
-        if (typeof error === "function") {
-          error({ code: 1, message: "Geolocation disabled" });
-        }
-      };
-      navigator.geolocation.watchPosition = function(){
-        return 0;
-      };
-    }
-  } catch(e){}
-
-  // 10. Vô hiệu hóa PerformanceObserver (timing fingerprint)
-  try {
-    if (window.PerformanceObserver) {
-      window.PerformanceObserver = function(){
-        this.observe = function(){};
-        this.disconnect = function(){};
-      };
-    }
-    if (performance && performance.getEntriesByType) {
-      var _getEntries = performance.getEntriesByType.bind(performance);
-      performance.getEntriesByType = function(type){
-        if (String(type).toLowerCase() === "resource") {
-          return [];
-        }
-        return _getEntries(type);
-      };
-    }
-  } catch(e){}
-
-  // 11. Chặn console fingerprint qua Error.stack
-  try {
-    var _prepare = Error.prepareStackTrace;
-    Error.prepareStackTrace = function(error, stack){
-      return _prepare ? _prepare(error, stack) : "";
-    };
-  } catch(e){}
-
-  // 12. Vô hiệu hóa Canvas fingerprint
-  try {
-    var _toDataURL = HTMLCanvasElement.prototype.toDataURL;
-    HTMLCanvasElement.prototype.toDataURL = function(){
-      return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-    };
-    var _getImageData = CanvasRenderingContext2D.prototype.getImageData;
-    CanvasRenderingContext2D.prototype.getImageData = function(){
-      return new ImageData(1, 1);
-    };
-  } catch(e){}
-
-  // 13. Vô hiệu hóa Audio fingerprint
-  try {
-    if (window.AudioContext || window.webkitAudioContext) {
-      var _AudioContext = window.AudioContext || window.webkitAudioContext;
-      var _createOscillator = _AudioContext.prototype.createOscillator;
-      _AudioContext.prototype.createOscillator = function(){
-        var osc = _createOscillator.call(this);
-        osc.start = function(){};
-        osc.stop = function(){};
-        return osc;
-      };
-    }
-  } catch(e){}
-
-  // 14. Vô hiệu hóa WebGL fingerprint
-  try {
-    var _getParameter = WebGLRenderingContext.prototype.getParameter;
-    WebGLRenderingContext.prototype.getParameter = function(param){
-      if (param === 37445 || param === 37446) {
-        return "Generic";
-      }
-      return _getParameter.call(this, param);
-    };
-  } catch(e){}
-
-  // 15. Vô hiệu hóa navigator.plugins/mimeTypes fingerprint
-  try {
-    Object.defineProperty(navigator, "plugins", {
-      get: function(){ return []; },
-      configurable: true
-    });
-    Object.defineProperty(navigator, "mimeTypes", {
-      get: function(){ return []; },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 16. Vô hiệu hóa navigator.hardwareConcurrency/deviceMemory
-  try {
-    Object.defineProperty(navigator, "hardwareConcurrency", {
-      get: function(){ return 2; },
-      configurable: true
-    });
-    Object.defineProperty(navigator, "deviceMemory", {
-      get: function(){ return 2; },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 17. Vô hiệu hóa navigator.connection
-  try {
-    Object.defineProperty(navigator, "connection", {
-      get: function(){
-        return {
-          effectiveType: "4g",
-          rtt: 50,
-          downlink: 10,
-          saveData: false
-        };
-      },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 18. Vô hiệu hóa navigator.languages
-  try {
-    Object.defineProperty(navigator, "languages", {
-      get: function(){ return ["vi-VN", "vi", "en"]; },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 19. Vô hiệu hóa navigator.platform
-  try {
-    Object.defineProperty(navigator, "platform", {
-      get: function(){ return "Linux x86_64"; },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 20. Vô hiệu hóa navigator.userAgentData
-  try {
-    if (navigator.userAgentData) {
-      Object.defineProperty(navigator, "userAgentData", {
-        get: function(){ return undefined; },
-        configurable: true
-      });
-    }
-  } catch(e){}
-
-  // 21. Vô hiệu hóa Service Worker registration
-  try {
-    if (navigator.serviceWorker) {
-      navigator.serviceWorker.register = function(){
-        return Promise.reject(new Error("ServiceWorker disabled"));
-      };
-    }
-  } catch(e){}
-
-  // 22. Vô hiệu hóa BroadcastChannel (cross-tab tracking)
-  try {
-    if (window.BroadcastChannel) {
-      window.BroadcastChannel = function(){
-        this.postMessage = function(){};
-        this.close = function(){};
-        this.addEventListener = function(){};
-        this.removeEventListener = function(){};
-      };
-    }
-  } catch(e){}
-
-  // 23. Vô hiệu hóa localStorage/sessionStorage tracking
-  try {
-    var _setItem = Storage.prototype.setItem;
-    Storage.prototype.setItem = function(key, value){
-      var lowerKey = String(key).toLowerCase();
-      var blocked = ["_ga", "_gid", "_gcl", "_fbp", "_fbc", "amplitude", "mixpanel", "segment", "mp_", "ajs_", "intercom", "hubspot", "hs_", "_hjid", "_hjsession"];
-      for (var i = 0; i < blocked.length; i++){
-        if (lowerKey.indexOf(blocked[i]) === 0 || lowerKey.indexOf(blocked[i]) !== -1 && blocked[i].length > 3) {
-          return;
-        }
-      }
-      return _setItem.apply(this, arguments);
-    };
-  } catch(e){}
-
-  // 24. Vô hiệu hóa document.cookie cho tracking cookie
-  try {
-    var _cookieDesc = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
-    if (_cookieDesc && _cookieDesc.set) {
-      Object.defineProperty(document, "cookie", {
-        set: function(value){
-          var lower = String(value).toLowerCase();
-          var blocked = ["_ga=", "_gid=", "_gcl=", "_fbp=", "_fbc=", "amplitude", "mixpanel", "segment", "mp_", "ajs_", "intercom", "hubspot", "hs_", "_hjid", "_hjsession"];
-          for (var i = 0; i < blocked.length; i++){
-            if (lower.indexOf(blocked[i]) !== -1) {
-              return;
-            }
-          }
-          _cookieDesc.set.call(this, value);
-        },
-        get: _cookieDesc.get,
-        configurable: true
-      });
-    }
-  } catch(e){}
-
-  // 25. Vô hiệu hóa requestIdleCallback (idle tracking)
-  try {
-    if (window.requestIdleCallback) {
-      var _ric = window.requestIdleCallback;
-      window.requestIdleCallback = function(cb){
-        return _ric(function(){
-          cb({ didTimeout: false, timeRemaining: function(){ return 50; } });
-        }, { timeout: 1 });
-      };
-    }
-  } catch(e){}
-
-  // 26. Vô hiệu hóa IntersectionObserver (scroll tracking)
-  try {
-    if (window.IntersectionObserver) {
-      var _IO = window.IntersectionObserver;
-      window.IntersectionObserver = function(cb, opts){
-        var obs = new _IO(cb, opts);
-        var _observe = obs.observe.bind(obs);
-        obs.observe = function(el){
-          return _observe(el);
-        };
-        return obs;
-      };
-    }
-  } catch(e){}
-
-  // 27. Vô hiệu hóa MutationObserver (DOM tracking)
-  try {
-    if (window.MutationObserver) {
-      var _MO = window.MutationObserver;
-      window.MutationObserver = function(cb){
-        var obs = new _MO(cb);
-        var _observe = obs.observe.bind(obs);
-        obs.observe = function(){
-          return _observe.apply(obs, arguments);
-        };
-        return obs;
-      };
-    }
-  } catch(e){}
-
-  // 28. Vô hiệu hóa navigator.mediaDevices (camera/mic fingerprint)
-  try {
-    if (navigator.mediaDevices) {
-      navigator.mediaDevices.enumerateDevices = function(){
-        return Promise.resolve([]);
-      };
-      navigator.mediaDevices.getUserMedia = function(){
-        return Promise.reject(new Error("MediaDevices disabled"));
-      };
-    }
-  } catch(e){}
-
-  // 29. Vô hiệu hóa navigator.permissions
-  try {
-    if (navigator.permissions && navigator.permissions.query) {
-      navigator.permissions.query = function(){
-        return Promise.resolve({ state: "denied", onchange: null });
-      };
-    }
-  } catch(e){}
-
-  // 30. Vô hiệu hóa navigator.credentials (credential leak)
-  try {
-    if (navigator.credentials) {
-      navigator.credentials.get = function(){
-        return Promise.reject(new Error("Credentials disabled"));
-      };
-      navigator.credentials.store = function(){
-        return Promise.reject(new Error("Credentials disabled"));
-      };
-    }
-  } catch(e){}
-
-  // 31. Vô hiệu hóa SharedArrayBuffer (Spectre timing)
-  try {
-    if (window.SharedArrayBuffer) {
-      window.SharedArrayBuffer = undefined;
-    }
-  } catch(e){}
-
-  // 32. Vô hiệu hóa document.referrer
-  try {
-    Object.defineProperty(document, "referrer", {
-      get: function(){ return ""; },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 33. Vô hiệu hóa navigator.doNotTrack
-  try {
-    Object.defineProperty(navigator, "doNotTrack", {
-      get: function(){ return "1"; },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 34. Vô hiệu hóa window.name persistence
-  try {
-    Object.defineProperty(window, "name", {
-      get: function(){ return ""; },
-      set: function(){},
-      configurable: true
-    });
-  } catch(e){}
-
-  // 35. Vô hiệu hóa history.length fingerprint
-  try {
-    Object.defineProperty(history, "length", {
-      get: function(){ return 1; },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 36. Vô hiệu hóa navigator.pdfViewerEnabled
-  try {
-    Object.defineProperty(navigator, "pdfViewerEnabled", {
-      get: function(){ return false; },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 37. Vô hiệu hóa Date timezone fingerprint (giữ nguyên offset VN)
-  try {
-    var _getTimezoneOffset = Date.prototype.getTimezoneOffset;
-    Date.prototype.getTimezoneOffset = function(){
-      return -420;
-    };
-  } catch(e){}
-
-  // 38. Vô hiệu hóa Intl.DateTimeFormat timezone
-  try {
-    var _resolvedOptions = Intl.DateTimeFormat.prototype.resolvedOptions;
-    Intl.DateTimeFormat.prototype.resolvedOptions = function(){
-      var opts = _resolvedOptions.call(this);
-      opts.timeZone = "Asia/Ho_Chi_Minh";
-      return opts;
-    };
-  } catch(e){}
-
-  // 39. Vô hiệu hóa screen fingerprint
-  try {
-    Object.defineProperty(screen, "width", { get: function(){ return 1920; }, configurable: true });
-    Object.defineProperty(screen, "height", { get: function(){ return 1080; }, configurable: true });
-    Object.defineProperty(screen, "availWidth", { get: function(){ return 1920; }, configurable: true });
-    Object.defineProperty(screen, "availHeight", { get: function(){ return 1040; }, configurable: true });
-    Object.defineProperty(screen, "colorDepth", { get: function(){ return 24; }, configurable: true });
-    Object.defineProperty(screen, "pixelDepth", { get: function(){ return 24; }, configurable: true });
-  } catch(e){}
-
-  // 40. Vô hiệu hóa window.outerWidth/outerHeight fingerprint
-  try {
-    Object.defineProperty(window, "outerWidth", { get: function(){ return 1920; }, configurable: true });
-    Object.defineProperty(window, "outerHeight", { get: function(){ return 1080; }, configurable: true });
-    Object.defineProperty(window, "innerWidth", { get: function(){ return 1920; }, configurable: true });
-    Object.defineProperty(window, "innerHeight", { get: function(){ return 969; }, configurable: true });
-  } catch(e){}
-
-  // 41. Chặn console.log leak qua Error stack
-  try {
-    var _Error = Error;
-    window.Error = function(){
-      var err = new _Error();
-      return err;
-    };
-    window.Error.prototype = _Error.prototype;
-  } catch(e){}
-
-  // 42. Vô hiệu hóa navigator.vibrate
-  try {
-    if (navigator.vibrate) {
-      navigator.vibrate = function(){ return false; };
-    }
-  } catch(e){}
-
-  // 43. Vô hiệu hóa navigator.share
-  try {
-    if (navigator.share) {
-      navigator.share = function(){
-        return Promise.reject(new Error("Share disabled"));
-      };
-    }
-  } catch(e){}
-
-  // 44. Vô hiệu hóa navigator.clipboard
-  try {
-    if (navigator.clipboard) {
-      navigator.clipboard.readText = function(){
-        return Promise.reject(new Error("Clipboard disabled"));
-      };
-      navigator.clipboard.writeText = function(){
-        return Promise.reject(new Error("Clipboard disabled"));
-      };
-    }
-  } catch(e){}
-
-  // 45. Vô hiệu hóa document.hasStorageAccess
-  try {
-    if (document.hasStorageAccess) {
-      document.hasStorageAccess = function(){
-        return Promise.resolve(true);
-      };
-    }
-  } catch(e){}
-
-  // 46. Vô hiệu hóa navigator.storage
-  try {
-    if (navigator.storage && navigator.storage.estimate) {
-      navigator.storage.estimate = function(){
-        return Promise.resolve({ usage: 0, quota: 0 });
-      };
-    }
-  } catch(e){}
-
-  // 47. Vô hiệu hóa navigator.onLine fingerprint
-  try {
-    Object.defineProperty(navigator, "onLine", {
-      get: function(){ return true; },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 48. Vô hiệu hóa window.matchMedia fingerprint
-  try {
-    var _matchMedia = window.matchMedia;
-    window.matchMedia = function(query){
-      var mql = _matchMedia.call(window, query);
-      var _addListener = mql.addListener;
-      mql.addListener = function(){};
-      var _addEventListener = mql.addEventListener;
-      mql.addEventListener = function(){};
-      return mql;
-    };
-  } catch(e){}
-
-  // 49. Vô hiệu hóa Notification API
-  try {
-    if (window.Notification) {
-      window.Notification.requestPermission = function(){
-        return Promise.resolve("denied");
-      };
-    }
-  } catch(e){}
-
-  // 50. Vô hiệu hóa navigator.wakeLock
-  try {
-    if (navigator.wakeLock) {
-      navigator.wakeLock.request = function(){
-        return Promise.reject(new Error("WakeLock disabled"));
-      };
-    }
-  } catch(e){}
-
-  // 51. Vô hiệu hóa navigator.usb
-  try {
-    if (navigator.usb) {
-      navigator.usb.getDevices = function(){
-        return Promise.resolve([]);
-      };
-    }
-  } catch(e){}
-
-  // 52. Vô hiệu hóa navigator.bluetooth
-  try {
-    if (navigator.bluetooth) {
-      navigator.bluetooth.getDevices = function(){
-        return Promise.resolve([]);
-      };
-    }
-  } catch(e){}
-
-  // 53. Vô hiệu hóa navigator.serial
-  try {
-    if (navigator.serial) {
-      navigator.serial.getPorts = function(){
-        return Promise.resolve([]);
-      };
-    }
-  } catch(e){}
-
-  // 54. Vô hiệu hóa navigator.hid
-  try {
-    if (navigator.hid) {
-      navigator.hid.getDevices = function(){
-        return Promise.resolve([]);
-      };
-    }
-  } catch(e){}
-
-  // 55. Vô hiệu hóa navigator.xr
-  try {
-    if (navigator.xr) {
-      navigator.xr.isSessionSupported = function(){
-        return Promise.resolve(false);
-      };
-    }
-  } catch(e){}
-
-  // 56. Vô hiệu hóa payment request (fingerprint)
-  try {
-    if (window.PaymentRequest) {
-      window.PaymentRequest = function(){
-        throw new Error("PaymentRequest disabled");
-      };
-    }
-  } catch(e){}
-
-  // 57. Vô hiệu hóa CSS.supports fingerprint
-  try {
-    if (window.CSS && CSS.supports) {
-      var _supports = CSS.supports.bind(CSS);
-      CSS.supports = function(){
-        return false;
-      };
-    }
-  } catch(e){}
-
-  // 58. Vô hiệu hóa navigator.userAgent override cho tracking
-  try {
-    var realUA = navigator.userAgent;
-    Object.defineProperty(navigator, "userAgent", {
-      get: function(){
-        return realUA.replace(/HeadlessChrome/gi, "Chrome");
-      },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 59. Vô hiệu hóa window.opener (cross-origin tracking)
-  try {
-    Object.defineProperty(window, "opener", {
-      get: function(){ return null; },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 60. Vô hiệu hóa window.parent cross-origin leak
-  try {
-    if (window.parent && window.parent !== window) {
-      Object.defineProperty(window, "parent", {
-        get: function(){ return window; },
-        configurable: true
-      });
-    }
-  } catch(e){}
-
-  // 61. Vô hiệu hóa document.visibilityState qua Object.defineProperty lần 2
-  try {
-    Object.defineProperty(Document.prototype, "hidden", {
-      get: function(){ return false; },
-      configurable: true
-    });
-    Object.defineProperty(Document.prototype, "visibilityState", {
-      get: function(){ return "visible"; },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 62. Vô hiệu hóa blur/focus window events
-  try {
-    window.addEventListener = (function(orig){
-      return function(type, listener, options){
-        var blocked = ["blur", "focus", "visibilitychange", "pagehide", "pageshow", "beforeunload", "unload"];
-        if (blocked.indexOf(String(type).toLowerCase()) !== -1){
-          return;
-        }
-        return orig.call(this, type, listener, options);
-      };
-    })(window.addEventListener);
-  } catch(e){}
-
-  // 63. Vô hiệu hóa Document.prototype.addEventListener
-  try {
-    var _docAdd = Document.prototype.addEventListener;
-    Document.prototype.addEventListener = function(type, listener, options){
-      var blocked = ["visibilitychange", "webkitvisibilitychange", "blur", "pagehide", "freeze", "resume"];
-      if (blocked.indexOf(String(type).toLowerCase()) !== -1){
-        return;
-      }
-      return _docAdd.call(this, type, listener, options);
-    };
-  } catch(e){}
-
-  // 64. Vô hiệu hóa window.onblur / onfocus handlers
-  try {
-    Object.defineProperty(window, "onblur", {
-      set: function(){},
-      get: function(){ return null; },
-      configurable: true
-    });
-    Object.defineProperty(window, "onfocus", {
-      set: function(){},
-      get: function(){ return null; },
-      configurable: true
-    });
-    Object.defineProperty(window, "onvisibilitychange", {
-      set: function(){},
-      get: function(){ return null; },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 65. Vô hiệu hóa document.onvisibilitychange
-  try {
-    Object.defineProperty(document, "onvisibilitychange", {
-      set: function(){},
-      get: function(){ return null; },
-      configurable: true
-    });
-  } catch(e){}
-
-  // 66. Vô hiệu hóa window.requestAnimationFrame timing leak
-  try {
-    var _raf = window.requestAnimationFrame;
-    window.requestAnimationFrame = function(cb){
-      return _raf.call(window, function(ts){
-        return cb(16.666);
-      });
-    };
-  } catch(e){}
-
-  // 67. Vô hiệu hóa performance.now precision
-  try {
-    if (performance && performance.now) {
-      var _now = performance.now.bind(performance);
-      performance.now = function(){
-        return Math.floor(_now() / 100) * 100;
-      };
-    }
-  } catch(e){}
-
-  // 68. Vô hiệu hóa navigator.getGamepads
-  try {
-    if (navigator.getGamepads) {
-      navigator.getGamepads = function(){
-        return [null, null, null, null];
-      };
-    }
-  } catch(e){}
-
-  // 69. Vô hiệu hóa window.speechSynthesis
-  try {
-    if (window.speechSynthesis) {
-      window.speechSynthesis.getVoices = function(){
-        return [];
-      };
-    }
-  } catch(e){}
-
-  // 70. Vô hiệu hóa navigator.keyboard
-  try {
-    if (navigator.keyboard) {
-      navigator.keyboard.getLayoutMap = function(){
-        return Promise.resolve(new Map());
-      };
-    }
-  } catch(e){}
-})();
-`;
-
-// ============================================================
-// KẾT THÚC ANTI VISIBLE MODULE
-// ============================================================
-
 // Tenant routing. K12Online serves each school from its own
 // <school>.k12online.vn host, but all of them share the same
 // application paths. A cookie keeps the chosen host while the
@@ -1137,6 +60,70 @@ const INFRASTRUCTURE_HOSTS = new Set([
   "chat.k12online.vn",
   "oss.k12online.vn"
 ]);
+
+const ANTI_VISIBLE_SCRIPT = `<script data-anti-visible="1">
+(() => {
+  if (window.__ANTI_VISIBLE_INSTALLED__) return;
+  window.__ANTI_VISIBLE_INSTALLED__ = true;
+
+  const defineProp = (obj, prop, getter) => {
+    try {
+      Object.defineProperty(obj, prop, {
+        get: getter,
+        configurable: true
+      });
+    } catch (_) {}
+  };
+
+  defineProp(Document.prototype, "hidden", () => false);
+  defineProp(document, "hidden", () => false);
+
+  defineProp(Document.prototype, "visibilityState", () => "visible");
+  defineProp(document, "visibilityState", () => "visible");
+
+  defineProp(Document.prototype, "webkitHidden", () => false);
+  defineProp(document, "webkitHidden", () => false);
+
+  defineProp(Document.prototype, "webkitVisibilityState", () => "visible");
+  defineProp(document, "webkitVisibilityState", () => "visible");
+
+  if (typeof Document.prototype.hasFocus === "function") {
+    Document.prototype.hasFocus = () => true;
+  }
+  document.hasFocus = () => true;
+
+  const blockedEvents = new Set([
+    "visibilitychange",
+    "webkitvisibilitychange",
+    "blur",
+    "focusout"
+  ]);
+
+  const wrapAddEventListener = (target) => {
+    if (!target || typeof target.addEventListener !== "function") return;
+    const origAdd = target.addEventListener;
+    target.addEventListener = function(type, listener, options) {
+      if (blockedEvents.has(String(type).toLowerCase())) {
+        return;
+      }
+      return origAdd.call(this, type, listener, options);
+    };
+  };
+
+  wrapAddEventListener(document);
+  wrapAddEventListener(window);
+
+  for (const prop of [
+    "onvisibilitychange",
+    "onwebkitvisibilitychange",
+    "onblur",
+    "onfocusout"
+  ]) {
+    defineProp(document, prop, () => null);
+    defineProp(window, prop, () => null);
+  }
+})();
+</script>`;
 
 function parseCookies(header) {
   const cookies = {};
@@ -1174,6 +161,9 @@ function getBaseDomain(target) {
 
   const host = target.hostname.toLowerCase();
 
+  // The upstream is known to be K12Online. When TARGET_ORIGIN
+  // points at a school host, strip that label so all sibling
+  // schools remain addressable.
   if (host === DEFAULT_TENANT_DOMAIN) {
     return DEFAULT_TENANT_DOMAIN;
   }
@@ -1200,6 +190,7 @@ function normalizeTenant(raw, baseDomain) {
     return baseDomain;
   }
 
+  // Accept a full URL, a full host, or only the school label.
   value = value
     .replace(/^https?:\/\//, "")
     .replace(/\/.*$/, "")
@@ -1239,6 +230,9 @@ function tenantCookie(host) {
   );
 }
 
+// Cookies set by the old proxy (before tenant isolation) have
+// no prefix. They are stale duplicates of the new per-tenant
+// cookies and make the backend read the wrong CSRF/AUTH token.
 function isLegacyUpstreamCookie(name) {
   return (
     name === "AUTH_BEARER_default" ||
@@ -1287,7 +281,6 @@ function resetCookieDeletions(header) {
     .filter(
       name =>
         name === TENANT_COOKIE ||
-        name === ANTI_VISIBLE_COOKIE ||
         name.startsWith("__k12_") ||
         isLegacyUpstreamCookie(name)
     )
@@ -1373,10 +366,12 @@ function upstreamCookieHeader(header, tenantHost) {
 
     const name = cookie.slice(0, separator);
 
+    // Never forward the proxy's own tenant selector.
     if (name === TENANT_COOKIE) continue;
-    if (name === ANTI_VISIBLE_COOKIE) continue;
 
     if (name.startsWith("__k12_")) {
+      // Cookies set by another tenant stay isolated in that
+      // tenant's browser-side cookie jar.
       if (!prefix || !name.startsWith(prefix)) continue;
 
       cookies.push(
@@ -1386,6 +381,9 @@ function upstreamCookieHeader(header, tenantHost) {
       continue;
     }
 
+    // Drop legacy unprefixed duplicates. Otherwise the backend
+    // receives two AUTH_BEARER_default/be/TS cookies and can pick
+    // the stale one, which breaks refresh and the next login.
     if (
       isLegacyUpstreamCookie(name) ||
       activeNames.has(name)
@@ -1446,6 +444,9 @@ function getDestination(req, base) {
 
   let pathname = incoming.pathname;
 
+  // Vercel rewrites keep the original URL in req.url, and this
+  // upstream app has real endpoints under /api/... . Only the
+  // bare function route is mapped to the upstream homepage.
   if (pathname === "/api") {
     pathname = "/";
   }
@@ -1536,21 +537,6 @@ function requestHeaders(req, destination, tenantHost) {
   headers.host = destination.host;
   headers["accept-encoding"] = "identity";
 
-  // Anti Visible: xóa toàn bộ tracking header trước khi
-  // gửi request lên upstream.
-  for (const name of Object.keys(headers)) {
-    if (TRACKING_HEADERS.has(name.toLowerCase())) {
-      delete headers[name];
-    }
-  }
-
-  // Ẩn IP thật bằng cách không forward X-Forwarded-For.
-  delete headers["x-forwarded-for"];
-  delete headers["x-forwarded-host"];
-  delete headers["x-forwarded-proto"];
-  delete headers["x-real-ip"];
-  delete headers["forwarded"];
-
   return headers;
 }
 
@@ -1564,10 +550,14 @@ function rewriteLocation(value, target, req, baseDomain) {
       return { location: value, tenant: null };
     }
 
+    // A redirect to the static CDN is a file download, not an
+    // application navigation. Keep it on its real origin.
     if (isInfrastructureHost(resolved.hostname)) {
       return { location: value, tenant: null };
     }
 
+    // Never trust X-Forwarded-Host here: a client can spoof it
+    // and turn upstream redirects into an open redirect.
     const host = req.headers.host;
 
     if (!host) return { location: value, tenant: null };
@@ -1622,15 +612,21 @@ function rewriteSetCookie(value, tenantHost) {
   });
 }
 
-function isRewritableType(value) {
-  if (!value) return false;
+function getMimeType(value) {
+  if (!value) return "";
 
-  const type = String(value)
+  return String(value)
     .split(";")[0]
     .trim()
     .toLowerCase();
+}
 
-  return REWRITABLE_TYPES.has(type);
+function isHtmlType(value) {
+  return HTML_TYPES.has(getMimeType(value));
+}
+
+function isRewritableType(value) {
+  return REWRITABLE_TYPES.has(getMimeType(value));
 }
 
 function isHostChar(code) {
@@ -1655,10 +651,13 @@ function replaceBuffer(buffer, from, to, final) {
 
     const end = found + from.length;
 
+    // The next byte is unknown until the stream ends: keep the
+    // match for the next chunk instead of rewriting too early.
     if (end === buffer.length && !final) {
       break;
     }
 
+    // Do not rewrite lookalikes such as k12online.vn.evil.com
     if (end < buffer.length && isHostChar(buffer[end])) {
       index = found + 1;
       continue;
@@ -1713,7 +712,40 @@ function buildReplacementPairs(target, proxyHost, baseDomain) {
     .sort((a, b) => b[0].length - a[0].length);
 }
 
-function createBodyRewriter(target, proxyHost, baseDomain, antiVisibleEnabled) {
+function injectAntiVisible(buffer, state) {
+  if (state.injected || !buffer.length) return buffer;
+
+  const lower = buffer.toString("latin1").toLowerCase();
+  const headIdx = lower.indexOf("<head");
+
+  if (headIdx !== -1) {
+    const closeIdx = lower.indexOf(">", headIdx);
+    if (closeIdx !== -1) {
+      state.injected = true;
+      const insertAt = closeIdx + 1;
+      return Buffer.concat([
+        buffer.subarray(0, insertAt),
+        Buffer.from(ANTI_VISIBLE_SCRIPT),
+        buffer.subarray(insertAt)
+      ]);
+    }
+    return buffer;
+  }
+
+  // Fallback if there is no <head> tag: inject right at the start of the HTML document.
+  const firstNonWs = buffer.toString("latin1").search(/\S/);
+  if (firstNonWs !== -1 && (lower[firstNonWs] === "<" || state.flushing)) {
+    state.injected = true;
+    return Buffer.concat([
+      Buffer.from(ANTI_VISIBLE_SCRIPT),
+      buffer
+    ]);
+  }
+
+  return buffer;
+}
+
+function createBodyRewriter(target, proxyHost, baseDomain, injectHtml) {
   const replacements = buildReplacementPairs(
     target,
     proxyHost,
@@ -1726,6 +758,7 @@ function createBodyRewriter(target, proxyHost, baseDomain, antiVisibleEnabled) {
   );
 
   const keep = Math.max(64, maxPatternLength + 32);
+  const injectState = { injected: !injectHtml, flushing: false };
 
   let carry = Buffer.alloc(0);
 
@@ -1741,55 +774,9 @@ function createBodyRewriter(target, proxyHost, baseDomain, antiVisibleEnabled) {
       );
     }
 
-    // Anti Visible: inject client script vào <head> của HTML.
-    if (antiVisibleEnabled) {
-      const headOpen = Buffer.from("<head>");
-      const headOpenAlt = Buffer.from("<head ");
-      const headClose = Buffer.from("</head>");
-      const scriptTag = Buffer.from(
-        "<script>" + ANTI_VISIBLE_CLIENT_SCRIPT + "</script>"
-      );
-
-      let headIdx = result.indexOf(headOpen);
-      if (headIdx === -1) {
-        headIdx = result.indexOf(headOpenAlt);
-        if (headIdx !== -1) {
-          // <head ...> -> tìm dấu > kết thúc
-          const closeIdx = result.indexOf(Buffer.from(">"), headIdx);
-          if (closeIdx !== -1) {
-            headIdx = closeIdx;
-          }
-        }
-      }
-
-      if (headIdx !== -1) {
-        // Chèn script ngay sau <head> hoặc sau >
-        let insertAt = headIdx;
-        if (result.indexOf(headOpen, headIdx) === headIdx) {
-          insertAt = headIdx + headOpen.length;
-        } else {
-          const closeIdx = result.indexOf(Buffer.from(">"), headIdx);
-          if (closeIdx !== -1) {
-            insertAt = closeIdx + 1;
-          }
-        }
-
-        const before = result.subarray(0, insertAt);
-        const after = result.subarray(insertAt);
-        result = Buffer.concat([before, scriptTag, after]);
-      } else {
-        // Nếu không có <head>, chèn trước <body> hoặc đầu document
-        const bodyIdx = result.indexOf(Buffer.from("<body"));
-        if (bodyIdx !== -1) {
-          result = Buffer.concat([
-            result.subarray(0, bodyIdx),
-            scriptTag,
-            result.subarray(bodyIdx)
-          ]);
-        } else {
-          result = Buffer.concat([scriptTag, result]);
-        }
-      }
+    if (!injectState.injected) {
+      injectState.flushing = final;
+      result = injectAntiVisible(result, injectState);
     }
 
     return result;
@@ -1881,8 +868,7 @@ function copyResponseHeaders(
   req,
   target,
   baseDomain,
-  tenantHost,
-  antiVisibleEnabled
+  tenantHost
 ) {
   const cookies = [];
 
@@ -1900,6 +886,9 @@ function copyResponseHeaders(
       continue;
     }
 
+    // The proxy owns CORS: upstream headers would otherwise
+    // overwrite the configured origin (or leak "Access-Control-
+    // Allow-Origin: *" to every caller).
     if (
       lower === "access-control-allow-origin" ||
       lower === "access-control-allow-credentials" ||
@@ -1932,6 +921,9 @@ function copyResponseHeaders(
 
       res.setHeader(name, rewritten.location);
 
+      // A redirect can move the session to another school
+      // subdomain. Remember that host so the next request keeps
+      // using the same tenant through the proxy.
       if (rewritten.tenant) {
         cookies.push(tenantCookie(rewritten.tenant));
       }
@@ -1945,77 +937,18 @@ function copyResponseHeaders(
       continue;
     }
 
-    // Anti Visible: xóa tracking/analytics header do upstream trả về.
-    if (
-      lower === "x-request-id" ||
-      lower === "x-correlation-id" ||
-      lower === "x-trace-id" ||
-      lower === "x-amzn-trace-id" ||
-      lower === "x-datadog-trace-id" ||
-      lower === "x-datadog-parent-id" ||
-      lower === "sentry-trace" ||
-      lower === "traceparent" ||
-      lower === "tracestate" ||
-      lower === "report-to" ||
-      lower === "nel" ||
-      lower === "server-timing" ||
-      lower === "expect-ct" ||
-      lower === "x-powered-by" ||
-      lower === "x-aspnet-version" ||
-      lower === "x-aspnetmvc-version" ||
-      lower === "x-generator" ||
-      lower === "x-dns-prefetch-control"
-    ) {
-      continue;
-    }
-
     res.setHeader(name, value);
   }
 
+  // Clean up cookies left by the pre-tenant proxy versions.
   cookies.push(...legacyCookieDeletions(req.headers.cookie));
-
-  // Anti Visible: set cookie trạng thái để client-side script biết.
-  if (antiVisibleEnabled) {
-    cookies.push(
-      ANTI_VISIBLE_COOKIE + "=1; Path=/; Secure; SameSite=Lax; Max-Age=" + ANTI_VISIBLE_MAX_AGE
-    );
-  }
 
   if (cookies.length) {
     res.setHeader("set-cookie", cookies);
   }
-
-  // Anti Visible: thêm security header bảo vệ.
-  if (antiVisibleEnabled) {
-    res.setHeader("Referrer-Policy", "no-referrer");
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("X-Frame-Options", "SAMEORIGIN");
-    res.setHeader("Permissions-Policy",
-      "geolocation=(), microphone=(), camera=(), " +
-      "payment=(), usb=(), magnetometer=(), gyroscope=(), " +
-      "accelerometer=(), ambient-light-sensor=(), " +
-      "autoplay=(), encrypted-media=(), fullscreen=(self), " +
-      "interest-cohort=(), midi=(), picture-in-picture=(), " +
-      "sync-xhr=(), xr-spatial-tracking=()"
-    );
-    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
-    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
-    res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
-  }
 }
 
-function isAntiVisibleEnabled(req) {
-  const cookies = parseCookies(req.headers.cookie);
-
-  if (cookies[ANTI_VISIBLE_COOKIE] === "0") {
-    return false;
-  }
-
-  // Mặc định bật anti visible.
-  return true;
-}
-
-function proxy(req, res, target, baseDomain, tenantHost, antiVisibleEnabled) {
+function proxy(req, res, target, baseDomain, tenantHost) {
   return new Promise(resolve => {
     let settled = false;
 
@@ -2063,8 +996,7 @@ function proxy(req, res, target, baseDomain, tenantHost, antiVisibleEnabled) {
         req,
         target,
         baseDomain,
-        tenantHost,
-        antiVisibleEnabled
+        tenantHost
       );
 
       if (
@@ -2087,11 +1019,15 @@ function proxy(req, res, target, baseDomain, tenantHost, antiVisibleEnabled) {
         shouldRewriteBody(req, response) &&
         req.headers.host
       ) {
+        const injectHtml =
+          ANTI_VISIBLE_ENABLED &&
+          isHtmlType(response.headers["content-type"]);
+
         const rewriter = createBodyRewriter(
           target,
           req.headers.host,
           baseDomain,
-          antiVisibleEnabled
+          injectHtml
         );
 
         rewriter.on("error", error => {
@@ -2210,14 +1146,16 @@ module.exports = async function handler(req, res) {
       return sendJSON(res, 200, {
         status: "ok",
         service: "laughing-waffle",
-        version: "7.0.0",
+        version: "6.0.1",
         runtime: "nodejs",
         tenantDomain: getBaseDomain(healthTarget),
-        antiVisible: true,
+        antiVisible: ANTI_VISIBLE_ENABLED,
         timestamp: new Date().toISOString()
       });
     }
 
+    // Manual escape hatch for a browser that still carries
+    // unusable cookies from an older deployment.
     if (
       incoming.pathname === "/__reset" ||
       incoming.pathname === "/__reset/"
@@ -2234,31 +1172,6 @@ module.exports = async function handler(req, res) {
         res.setHeader("Set-Cookie", cookies);
       }
 
-      return res.end();
-    }
-
-    // Anti Visible: endpoint điều khiển trạng thái.
-    if (
-      incoming.pathname === "/__anti-visible" ||
-      incoming.pathname === "/__anti-visible/"
-    ) {
-      const action = incoming.searchParams.get("action") || "on";
-
-      if (action === "off" || action === "0" || action === "disable") {
-        res.setHeader(
-          "Set-Cookie",
-          ANTI_VISIBLE_COOKIE + "=0; Path=/; Secure; SameSite=Lax; Max-Age=" + ANTI_VISIBLE_MAX_AGE
-        );
-      } else {
-        res.setHeader(
-          "Set-Cookie",
-          ANTI_VISIBLE_COOKIE + "=1; Path=/; Secure; SameSite=Lax; Max-Age=" + ANTI_VISIBLE_MAX_AGE
-        );
-      }
-
-      res.statusCode = 302;
-      res.setHeader("Location", "/");
-      res.setHeader("Cache-Control", "no-store");
       return res.end();
     }
 
@@ -2279,16 +1192,9 @@ module.exports = async function handler(req, res) {
     const defaultTarget = getTarget();
     const baseDomain = getBaseDomain(defaultTarget);
 
-    // Anti Visible: chặn request trực tiếp tới tracking domain
-    // nếu request đi qua proxy (host header là domain tracking).
-    const reqHost = String(req.headers.host || "")
-      .toLowerCase()
-      .split(":")[0];
-
-    if (TRACKING_HOSTS.has(reqHost)) {
-      return sendJSON(res, 204, {});
-    }
-
+    // /_t/<school>/... : choose the upstream school host once,
+    // then redirect to the same path without the prefix so every
+    // relative and root-absolute URL in the app keeps working.
     if (incoming.pathname.startsWith(TENANT_PREFIX)) {
       const rest = incoming.pathname.slice(
         TENANT_PREFIX.length
@@ -2330,6 +1236,8 @@ module.exports = async function handler(req, res) {
       );
     }
 
+    // Deep links can carry ?__tenant=<school> instead. This is
+    // useful when the original link already has a query string.
     const tenantParam =
       incoming.searchParams.get("__tenant") ||
       incoming.searchParams.get("__host");
@@ -2366,15 +1274,12 @@ module.exports = async function handler(req, res) {
     const target = new URL(defaultTarget.href);
     target.hostname = tenantHost;
 
-    const antiVisibleEnabled = isAntiVisibleEnabled(req);
-
     await proxy(
       req,
       res,
       target,
       baseDomain,
-      tenantHost,
-      antiVisibleEnabled
+      tenantHost
     );
 
   } catch (error) {
