@@ -4,12 +4,6 @@ const https = require("https");
 const { Transform } = require("stream");
 
 const TIMEOUT_MS = 20000;
-const ANTI_VISIBLE_ENABLED = process.env.ANTI_VISIBLE !== "0";
-
-const HTML_TYPES = new Set([
-  "text/html",
-  "application/xhtml+xml"
-]);
 
 const REWRITABLE_TYPES = new Set([
   "text/html",
@@ -41,19 +35,12 @@ const HOP_HEADERS = new Set([
   "upgrade"
 ]);
 
-// Tenant routing. K12Online serves each school from its own
-// <school>.k12online.vn host, but all of them share the same
-// application paths. A cookie keeps the chosen host while the
-// browser URL stays on the proxy.
 const TENANT_COOKIE = "__k12_upstream";
 const TENANT_PREFIX = "/_t/";
 const DEFAULT_TENANT_DOMAIN = "k12online.vn";
 const HOST_PATTERN =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 
-// Assets and realtime endpoints must keep loading from their
-// original CDN; routing them through the proxy would only add
-// latency and could break websocket/static behaviour.
 const INFRASTRUCTURE_HOSTS = new Set([
   "static.k12online.vn",
   "cdn.k12online.vn",
@@ -61,112 +48,66 @@ const INFRASTRUCTURE_HOSTS = new Set([
   "oss.k12online.vn"
 ]);
 
-const ANTI_VISIBLE_SCRIPT = `<script data-anti-visible="1">
-(() => {
-  if (window.__ANTI_VISIBLE_INSTALLED__) return;
-  window.__ANTI_VISIBLE_INSTALLED__ = true;
+const ANTI_VISIBILITY_SCRIPT = `<script data-proxy-anti-visibility="1">(function(){if(window.__PROXY_ANTI_VISIBILITY__)return;window.__PROXY_ANTI_VISIBILITY__=true;const BLOCKED_DOC_EVENTS=new Set(["visibilitychange","webkitvisibilitychange","mozvisibilitychange","msvisibilitychange"]);const BLOCKED_WIN_EVENTS=new Set(["blur","focusout","pagehide"]);function defineProp(obj,prop,getter){try{Object.defineProperty(obj,prop,{get:getter,configurable:true});}catch(_){}}defineProp(Document.prototype,"hidden",()=>false);defineProp(Document.prototype,"webkitHidden",()=>false);defineProp(Document.prototype,"visibilityState",()=>"visible");defineProp(Document.prototype,"webkitVisibilityState",()=>"visible");if(typeof document!=="undefined"){defineProp(document,"hidden",()=>false);defineProp(document,"webkitHidden",()=>false);defineProp(document,"visibilityState",()=>"visible");defineProp(document,"webkitVisibilityState",()=>"visible");}if(typeof Window!=="undefined"&&Window.prototype&&typeof Window.prototype.hasFocus==="function"){Window.prototype.hasFocus=()=>true;}if(typeof document!=="undefined"&&typeof document.hasFocus==="function"){document.hasFocus=()=>true;}const origDocAdd=EventTarget.prototype.addEventListener;const origWinAdd=window.addEventListener.bind(window);EventTarget.prototype.addEventListener=function(type,listener,options){if(this===document&&BLOCKED_DOC_EVENTS.has(type))return;if((this===window||this===document)&&BLOCKED_WIN_EVENTS.has(type))return;return origDocAdd.call(this,type,listener,options);};window.addEventListener=function(type,listener,options){if(BLOCKED_WIN_EVENTS.has(type)||BLOCKED_DOC_EVENTS.has(type))return;return origWinAdd(type,listener,options);};window.addEventListener("visibilitychange",e=>{e.stopImmediatePropagation();},true);window.addEventListener("blur",e=>{e.stopImmediatePropagation();},true);document.addEventListener("visibilitychange",e=>{e.stopImmediatePropagation();},true);document.addEventListener("blur",e=>{e.stopImmediatePropagation();},true);for(const prop of ["onvisibilitychange","onwebkitvisibilitychange","onblur","onfocusout","onpagehide"]){try{Object.defineProperty(window,prop,{get:()=>null,set:()=>{},configurable:true});}catch(_){}try{Object.defineProperty(document,prop,{get:()=>null,set:()=>{},configurable:true});}catch(_){}}})();</script>`;
 
-  const defineGetter = (obj, prop, getter) => {
-    if (!obj) return;
-    try {
-      Object.defineProperty(obj, prop, {
-        get: getter,
-        set: () => {},
-        configurable: true
-      });
-    } catch (_) {}
-  };
+function isAntiVisibilityEnabled() {
+  const raw = String(process.env.ANTI_VISIBILITY || "1")
+    .trim()
+    .toLowerCase();
 
-  const forceVisible = () => {
-    defineGetter(Document.prototype, "hidden", () => false);
-    defineGetter(document, "hidden", () => false);
-    defineGetter(Document.prototype, "visibilityState", () => "visible");
-    defineGetter(document, "visibilityState", () => "visible");
-    defineGetter(Document.prototype, "webkitHidden", () => false);
-    defineGetter(document, "webkitHidden", () => false);
-    defineGetter(Document.prototype, "webkitVisibilityState", () => "visible");
-    defineGetter(document, "webkitVisibilityState", () => "visible");
-  };
+  return !["0", "false", "off", "no"].includes(raw);
+}
 
-  forceVisible();
+function isHtmlResponse(response) {
+  const ct = String(response.headers["content-type"] || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
 
-  const patchHasFocus = (obj) => {
-    if (!obj) return;
-    try {
-      Object.defineProperty(obj, "hasFocus", {
-        value: () => true,
-        configurable: true,
-        writable: true
-      });
-    } catch (_) {
-      try { obj.hasFocus = () => true; } catch (__) {}
+  return ct === "text/html" || ct === "application/xhtml+xml";
+}
+
+function injectAntiVisibility(buffer, injectedState, final) {
+  if (injectedState.done) return buffer;
+
+  const text = buffer.toString("utf8");
+  const lower = text.toLowerCase();
+
+  const headIdx = lower.indexOf("<head");
+  if (headIdx !== -1) {
+    const closeHeadTag = lower.indexOf(">", headIdx);
+    if (closeHeadTag !== -1) {
+      injectedState.done = true;
+      const pos = closeHeadTag + 1;
+      return Buffer.from(
+        text.slice(0, pos) + ANTI_VISIBILITY_SCRIPT + text.slice(pos),
+        "utf8"
+      );
     }
-  };
-
-  patchHasFocus(Document.prototype);
-  patchHasFocus(document);
-
-  const blockedEvents = new Set([
-    "visibilitychange",
-    "webkitvisibilitychange",
-    "blur",
-    "focusout",
-    "pagehide",
-    "freeze"
-  ]);
-
-  const isTrackedTarget = (t) =>
-    t === window ||
-    t === document ||
-    t === document.body ||
-    t === document.documentElement;
-
-  const patchAddEventListener = (proto) => {
-    if (!proto || typeof proto.addEventListener !== "function") return;
-    const origAdd = proto.addEventListener;
-    proto.addEventListener = function(type, listener, options) {
-      const ev = String(type || "").toLowerCase();
-      if (blockedEvents.has(ev) && isTrackedTarget(this)) {
-        return;
-      }
-      return origAdd.call(this, type, listener, options);
-    };
-  };
-
-  if (typeof EventTarget !== "undefined") {
-    patchAddEventListener(EventTarget.prototype);
-  }
-  patchAddEventListener(window);
-  patchAddEventListener(document);
-
-  for (const ev of blockedEvents) {
-    window.addEventListener(ev, (e) => {
-      e.stopImmediatePropagation();
-      e.stopPropagation();
-    }, true);
-    document.addEventListener(ev, (e) => {
-      e.stopImmediatePropagation();
-      e.stopPropagation();
-    }, true);
+    if (!final) return buffer;
   }
 
-  for (const prop of [
-    "onvisibilitychange",
-    "onwebkitvisibilitychange",
-    "onblur",
-    "onfocusout",
-    "onpagehide"
-  ]) {
-    defineGetter(window, prop, () => null);
-    defineGetter(document, prop, () => null);
+  const bodyIdx = lower.indexOf("<body");
+  if (bodyIdx !== -1) {
+    const closeBodyTag = lower.indexOf(">", bodyIdx);
+    if (closeBodyTag !== -1) {
+      injectedState.done = true;
+      const pos = closeBodyTag + 1;
+      return Buffer.from(
+        text.slice(0, pos) + ANTI_VISIBILITY_SCRIPT + text.slice(pos),
+        "utf8"
+      );
+    }
+    if (!final) return buffer;
   }
 
-  setInterval(() => {
-    forceVisible();
-    patchHasFocus(document);
-  }, 250);
-})();
-</script>`;
+  if (final) {
+    injectedState.done = true;
+    return Buffer.from(ANTI_VISIBILITY_SCRIPT + text, "utf8");
+  }
+
+  return buffer;
+}
 
 function parseCookies(header) {
   const cookies = {};
@@ -204,9 +145,6 @@ function getBaseDomain(target) {
 
   const host = target.hostname.toLowerCase();
 
-  // The upstream is known to be K12Online. When TARGET_ORIGIN
-  // points at a school host, strip that label so all sibling
-  // schools remain addressable.
   if (host === DEFAULT_TENANT_DOMAIN) {
     return DEFAULT_TENANT_DOMAIN;
   }
@@ -233,7 +171,6 @@ function normalizeTenant(raw, baseDomain) {
     return baseDomain;
   }
 
-  // Accept a full URL, a full host, or only the school label.
   value = value
     .replace(/^https?:\/\//, "")
     .replace(/\/.*$/, "")
@@ -273,9 +210,6 @@ function tenantCookie(host) {
   );
 }
 
-// Cookies set by the old proxy (before tenant isolation) have
-// no prefix. They are stale duplicates of the new per-tenant
-// cookies and make the backend read the wrong CSRF/AUTH token.
 function isLegacyUpstreamCookie(name) {
   return (
     name === "AUTH_BEARER_default" ||
@@ -409,12 +343,9 @@ function upstreamCookieHeader(header, tenantHost) {
 
     const name = cookie.slice(0, separator);
 
-    // Never forward the proxy's own tenant selector.
     if (name === TENANT_COOKIE) continue;
 
     if (name.startsWith("__k12_")) {
-      // Cookies set by another tenant stay isolated in that
-      // tenant's browser-side cookie jar.
       if (!prefix || !name.startsWith(prefix)) continue;
 
       cookies.push(
@@ -424,9 +355,6 @@ function upstreamCookieHeader(header, tenantHost) {
       continue;
     }
 
-    // Drop legacy unprefixed duplicates. Otherwise the backend
-    // receives two AUTH_BEARER_default/be/TS cookies and can pick
-    // the stale one, which breaks refresh and the next login.
     if (
       isLegacyUpstreamCookie(name) ||
       activeNames.has(name)
@@ -487,9 +415,6 @@ function getDestination(req, base) {
 
   let pathname = incoming.pathname;
 
-  // Vercel rewrites keep the original URL in req.url, and this
-  // upstream app has real endpoints under /api/... . Only the
-  // bare function route is mapped to the upstream homepage.
   if (pathname === "/api") {
     pathname = "/";
   }
@@ -593,14 +518,10 @@ function rewriteLocation(value, target, req, baseDomain) {
       return { location: value, tenant: null };
     }
 
-    // A redirect to the static CDN is a file download, not an
-    // application navigation. Keep it on its real origin.
     if (isInfrastructureHost(resolved.hostname)) {
       return { location: value, tenant: null };
     }
 
-    // Never trust X-Forwarded-Host here: a client can spoof it
-    // and turn upstream redirects into an open redirect.
     const host = req.headers.host;
 
     if (!host) return { location: value, tenant: null };
@@ -655,21 +576,15 @@ function rewriteSetCookie(value, tenantHost) {
   });
 }
 
-function getMimeType(value) {
-  if (!value) return "";
+function isRewritableType(value) {
+  if (!value) return false;
 
-  return String(value)
+  const type = String(value)
     .split(";")[0]
     .trim()
     .toLowerCase();
-}
 
-function isHtmlType(value) {
-  return HTML_TYPES.has(getMimeType(value));
-}
-
-function isRewritableType(value) {
-  return REWRITABLE_TYPES.has(getMimeType(value));
+  return REWRITABLE_TYPES.has(type);
 }
 
 function isHostChar(code) {
@@ -694,13 +609,10 @@ function replaceBuffer(buffer, from, to, final) {
 
     const end = found + from.length;
 
-    // The next byte is unknown until the stream ends: keep the
-    // match for the next chunk instead of rewriting too early.
     if (end === buffer.length && !final) {
       break;
     }
 
-    // Do not rewrite lookalikes such as k12online.vn.evil.com
     if (end < buffer.length && isHostChar(buffer[end])) {
       index = found + 1;
       continue;
@@ -755,56 +667,7 @@ function buildReplacementPairs(target, proxyHost, baseDomain) {
     .sort((a, b) => b[0].length - a[0].length);
 }
 
-function injectAntiVisible(buffer, state) {
-  if (state.injected || !buffer.length) return buffer;
-
-  const text = buffer.toString("latin1");
-  const lower = text.toLowerCase();
-
-  if (state.waitingHeadClose) {
-    const closeIdx = lower.indexOf(">");
-    if (closeIdx !== -1) {
-      state.waitingHeadClose = false;
-      state.injected = true;
-      const insertAt = closeIdx + 1;
-      return Buffer.concat([
-        buffer.subarray(0, insertAt),
-        Buffer.from(ANTI_VISIBLE_SCRIPT),
-        buffer.subarray(insertAt)
-      ]);
-    }
-    return buffer;
-  }
-
-  const headIdx = lower.indexOf("<head");
-  if (headIdx !== -1) {
-    const closeIdx = lower.indexOf(">", headIdx);
-    if (closeIdx !== -1) {
-      state.injected = true;
-      const insertAt = closeIdx + 1;
-      return Buffer.concat([
-        buffer.subarray(0, insertAt),
-        Buffer.from(ANTI_VISIBLE_SCRIPT),
-        buffer.subarray(insertAt)
-      ]);
-    }
-    state.waitingHeadClose = true;
-    return buffer;
-  }
-
-  const firstNonWs = text.search(/\S/);
-  if (firstNonWs !== -1 && (lower[firstNonWs] === "<" || state.flushing)) {
-    state.injected = true;
-    return Buffer.concat([
-      Buffer.from(ANTI_VISIBLE_SCRIPT),
-      buffer
-    ]);
-  }
-
-  return buffer;
-}
-
-function createBodyRewriter(target, proxyHost, baseDomain, injectHtml) {
+function createBodyRewriter(target, proxyHost, baseDomain, injectScript) {
   const replacements = buildReplacementPairs(
     target,
     proxyHost,
@@ -816,17 +679,17 @@ function createBodyRewriter(target, proxyHost, baseDomain, injectHtml) {
     0
   );
 
-  const keep = Math.max(64, maxPatternLength + 32);
-  const injectState = {
-    injected: !injectHtml,
-    flushing: false,
-    waitingHeadClose: false
-  };
+  const keep = Math.max(128, maxPatternLength + 64);
+  const injectedState = { done: !injectScript };
 
   let carry = Buffer.alloc(0);
 
   function rewrite(buffer, final) {
     let result = buffer;
+
+    if (injectScript && !injectedState.done) {
+      result = injectAntiVisibility(result, injectedState, final);
+    }
 
     for (const [from, to] of replacements) {
       result = replaceBuffer(
@@ -835,11 +698,6 @@ function createBodyRewriter(target, proxyHost, baseDomain, injectHtml) {
         to,
         final
       );
-    }
-
-    if (!injectState.injected) {
-      injectState.flushing = final;
-      result = injectAntiVisible(result, injectState);
     }
 
     return result;
@@ -949,9 +807,6 @@ function copyResponseHeaders(
       continue;
     }
 
-    // The proxy owns CORS: upstream headers would otherwise
-    // overwrite the configured origin (or leak "Access-Control-
-    // Allow-Origin: *" to every caller).
     if (
       lower === "access-control-allow-origin" ||
       lower === "access-control-allow-credentials" ||
@@ -984,9 +839,6 @@ function copyResponseHeaders(
 
       res.setHeader(name, rewritten.location);
 
-      // A redirect can move the session to another school
-      // subdomain. Remember that host so the next request keeps
-      // using the same tenant through the proxy.
       if (rewritten.tenant) {
         cookies.push(tenantCookie(rewritten.tenant));
       }
@@ -1003,7 +855,6 @@ function copyResponseHeaders(
     res.setHeader(name, value);
   }
 
-  // Clean up cookies left by the pre-tenant proxy versions.
   cookies.push(...legacyCookieDeletions(req.headers.cookie));
 
   if (cookies.length) {
@@ -1082,15 +933,14 @@ function proxy(req, res, target, baseDomain, tenantHost) {
         shouldRewriteBody(req, response) &&
         req.headers.host
       ) {
-        const injectHtml =
-          ANTI_VISIBLE_ENABLED &&
-          isHtmlType(response.headers["content-type"]);
+        const injectScript =
+          isAntiVisibilityEnabled() && isHtmlResponse(response);
 
         const rewriter = createBodyRewriter(
           target,
           req.headers.host,
           baseDomain,
-          injectHtml
+          injectScript
         );
 
         rewriter.on("error", error => {
@@ -1212,13 +1062,11 @@ module.exports = async function handler(req, res) {
         version: "6.0.1",
         runtime: "nodejs",
         tenantDomain: getBaseDomain(healthTarget),
-        antiVisible: ANTI_VISIBLE_ENABLED,
+        antiVisibility: isAntiVisibilityEnabled(),
         timestamp: new Date().toISOString()
       });
     }
 
-    // Manual escape hatch for a browser that still carries
-    // unusable cookies from an older deployment.
     if (
       incoming.pathname === "/__reset" ||
       incoming.pathname === "/__reset/"
@@ -1255,9 +1103,6 @@ module.exports = async function handler(req, res) {
     const defaultTarget = getTarget();
     const baseDomain = getBaseDomain(defaultTarget);
 
-    // /_t/<school>/... : choose the upstream school host once,
-    // then redirect to the same path without the prefix so every
-    // relative and root-absolute URL in the app keeps working.
     if (incoming.pathname.startsWith(TENANT_PREFIX)) {
       const rest = incoming.pathname.slice(
         TENANT_PREFIX.length
@@ -1299,8 +1144,6 @@ module.exports = async function handler(req, res) {
       );
     }
 
-    // Deep links can carry ?__tenant=<school> instead. This is
-    // useful when the original link already has a query string.
     const tenantParam =
       incoming.searchParams.get("__tenant") ||
       incoming.searchParams.get("__host");
